@@ -14,14 +14,14 @@
         <div class="brand-mark">✦</div>
         <div>
           <strong>懒🐽周表机</strong>
-          <span>先加载周表底图，再填写内容并导出</span>
+          <span>加载底图，填写周表，也可以拖入图片自由排版</span>
         </div>
       </div>
       <div class="top-actions">
-        <button class="button ghost" id="undoBtn" data-requires-template title="撤销 Ctrl/Cmd+Z">撤销</button>
-        <button class="button ghost" id="redoBtn" data-requires-template title="重做 Ctrl/Cmd+Shift+Z">重做</button>
-        <button class="button secondary" id="exportTemplateBtn" data-requires-template>导出可编辑模板</button>
-        <button class="button primary" id="exportBtn" data-requires-template>导出 PNG</button>
+        <button class="button ghost" id="undoBtn" title="撤销 Ctrl/Cmd+Z">撤销</button>
+        <button class="button ghost" id="redoBtn" title="重做 Ctrl/Cmd+Shift+Z">重做</button>
+        <button class="button secondary" id="saveTemplateBtn" data-requires-template title="保存为可继续编辑的 PNG">保存模板</button>
+        <button class="button primary" id="exportBtn" data-requires-template title="按住 Shift 点击可只导出编辑数据">导出 PNG</button>
       </div>
     </header>
 
@@ -30,34 +30,32 @@
         <nav class="mode-tabs" aria-label="工作模式">
           <button class="mode-tab active" data-mode="generate" data-requires-template>快速生成</button>
           <button class="mode-tab" data-mode="layout" data-requires-template>位置编辑</button>
-          <button class="mode-tab" data-mode="data">可编辑模板</button>
         </nav>
 
         <section class="panel active" data-panel="generate">
-          <div class="notice template-needed-notice" data-template-empty-note>请先加载一张周表图片。加载后，这里会出现每天的早播和晚播输入框。</div>
+          <div class="notice template-needed-notice" data-template-empty-note>请先加载一张周表图片，或把图片拖进中间的画布。</div>
           <div class="section-heading">
             <div>
               <h2>周表内容</h2>
-              <p>每天都可以分别填写早播和晚播。</p>
+              <p>每天可以分别填写早播和晚播。</p>
             </div>
             <button class="icon-button" id="clearScheduleBtn" title="清空全部内容">清</button>
           </div>
 
-
           <div class="global-time-panel">
             <div class="global-time-box two-lines">
-              <label>早播全局时间
+              <label>早播统一时间
                 <input id="globalMorningTimeValue" value="" placeholder="例如 11:00-13:00" />
               </label>
               <button class="button secondary" id="syncMorningTimeBtn">同步早播</button>
             </div>
             <div class="global-time-box two-lines">
-              <label>晚播全局时间
+              <label>晚播统一时间
                 <input id="globalEveningTimeValue" value="" placeholder="例如 19:00-22:00" />
               </label>
               <button class="button secondary" id="syncEveningTimeBtn">同步晚播</button>
             </div>
-            <p class="field-help no-gap">把同一个时间填到所有早播或晚播中。每一天仍可单独修改，也不会自动打开时间显示。</p>
+            <p class="field-help no-gap">一键把同一时间填到全部早播或晚播。每一天仍可单独修改。</p>
           </div>
 
           <details class="details-block" open>
@@ -70,7 +68,7 @@
               <button type="button" class="chip" data-text-template="content-time">内容＋时间</button>
               <button type="button" class="chip" data-text-template="content-only">仅内容</button>
             </div>
-            <p class="field-help">这里决定内容和时间在每个时段里怎样排列。没有填写内容时，该时段不会显示；关闭时间后只显示内容。</p>
+            <p class="field-help">没有内容的时段不会显示。关闭“显示时间”后，只保留内容。</p>
           </details>
 
           <div id="scheduleForm" class="schedule-form"></div>
@@ -100,21 +98,25 @@
                 <input id="globalColor" type="color" value="#20223b" />
               </label>
             </div>
-            <button class="button secondary full" id="applyGlobalStyleBtn">应用到周表文本</button>
+            <button class="button secondary full" id="applyGlobalStyleBtn">应用到周表文字</button>
           </details>
         </section>
 
         <section class="panel" data-panel="layout">
-          <div class="notice template-needed-notice" data-template-empty-note>加载图片后，才能查看和调整文字框位置。</div>
+          <div class="notice template-needed-notice" data-template-empty-note>加载图片后，才能调整文字和图片的位置。</div>
           <div class="section-heading">
             <div>
               <h2>位置编辑</h2>
-              <p>拖动每个文字框调整位置，也可以添加额外文字。</p>
+              <p>文字框可以移动和缩放；图片还可以旋转。</p>
             </div>
-            <button class="icon-button" id="addTextBtn" title="添加文字框">＋</button>
+            <div class="layout-heading-actions">
+              <button class="icon-button" id="addTextBtn" title="添加文字框">T</button>
+              <button class="icon-button" id="addImageBtn" title="添加图片">图</button>
+              <input id="imageElementInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+            </div>
           </div>
           <div class="notice">
-            蓝框就是文字会出现的位置。打开辅助线后，可以更容易地把各个文字框排整齐。
+            模板加载后，把图片拖进画布会新增一个图片元素。选中图片后，可拖动四角缩放，用上方圆点旋转。
           </div>
           <div class="toggle-stack">
             <label class="toggle-line">
@@ -123,7 +125,7 @@
             </label>
             <label class="toggle-line">
               <input type="checkbox" id="showTextBoxGuides" checked />
-              <span>显示文字框的横线和竖线</span>
+              <span>显示元素的横线和竖线</span>
             </label>
             <label class="toggle-line">
               <input type="checkbox" id="snapToGrid" checked />
@@ -145,7 +147,7 @@
                 <option value="schedule-bottom-morning">下排早播（周五至周日）</option>
                 <option value="schedule-bottom-evening">下排晚播（周五至周日）</option>
                 <option value="schedule-all">全部周表文字框</option>
-                <option value="unlocked-all">全部已解锁文字框</option>
+                <option value="unlocked-all">全部已解锁元素</option>
               </select>
             </label>
             <div class="align-grid">
@@ -156,46 +158,22 @@
               <button class="button secondary small wide" data-align="distribute-x">首尾横向分散</button>
               <button class="button secondary small wide" data-align="distribute-y">首尾纵向分散</button>
             </div>
-            <p class="field-help">分散排列会保留最前和最后一个文字框的位置，再把中间的文字框均匀排开。</p>
+            <p class="field-help">分散排列会保留最前和最后一个元素的位置，再把中间元素均匀排开。</p>
           </details>
 
           <div class="subheading-row">
-            <strong>文字框</strong>
+            <strong>画布元素</strong>
             <span>点击选择，点锁可以固定位置</span>
           </div>
           <div class="layer-list" id="layerList"></div>
 
           <details class="details-block coordinate-block" open>
             <summary>直接编辑坐标</summary>
-            <div class="coordinate-head"><span>文字框</span><span>X</span><span>Y</span><span>宽</span><span>高</span></div>
+            <div class="coordinate-head"><span>元素</span><span>X</span><span>Y</span><span>宽</span><span>高</span><span>角度</span></div>
             <div id="coordinateEditor" class="coordinate-editor"></div>
           </details>
 
-          <button class="button ghost danger full" id="resetLayoutBtn">恢复默认位置</button>
-        </section>
-
-        <section class="panel" data-panel="data">
-          <div class="section-heading">
-            <div>
-              <h2>保存与导入</h2>
-              <p>可编辑模板会记住当前文字、开关和位置，之后可以接着修改。</p>
-            </div>
-          </div>
-          <div class="notice strong-notice">
-            “导出 PNG”用于发布成品；“导出可编辑模板”会保存当前画面和所有编辑状态，之后导入就能继续修改。
-          </div>
-          <button class="button secondary full no-top" id="exportTemplateDataBtn" data-requires-template>导出可编辑模板</button>
-          <div class="drop-zone" id="pngDropZone" tabindex="0">
-            <strong>导入可编辑模板</strong>
-            <span>把文件拖到这里，或点击选择</span>
-            <input id="pngImportInput" type="file" accept="image/png" hidden />
-          </div>
-          <div class="metadata-card">
-            <div class="metadata-row"><span>导入状态</span><strong id="metadataStatus">还没有导入</strong></div>
-            <div class="metadata-row"><span>文字框数量</span><strong id="metadataLayerCount">—</strong></div>
-          </div>
-          <button class="button secondary full" id="copyMetadataBtn" data-requires-template>复制当前备份</button>
-          <button class="button ghost full" id="downloadJsonBtn" data-requires-template>下载备份文件</button>
+          <button class="button ghost danger full" id="resetLayoutBtn">恢复周表文字默认位置</button>
         </section>
       </aside>
 
@@ -212,10 +190,10 @@
         <div class="canvas-stage" id="canvasStage">
           <div class="canvas-empty" id="canvasEmptyState">
             <div class="canvas-empty-icon">＋</div>
-            <strong>先加载一张周表图片</strong>
-            <span>支持 PNG、JPG 和 WebP。加载后再填写文字、调整位置。</span>
+            <strong>加载一张周表图片</strong>
+            <span>点击按钮或把 PNG、JPG、WebP 拖到这里。保存过的模板 PNG 会一起恢复文字和排版。</span>
             <button class="button primary" id="emptyUploadBtn">加载图片模板</button>
-            <small>也可以从“可编辑模板”页面导入之前保存的文件</small>
+            <small>加载模板后，再拖入图片会把它添加到画布上。</small>
           </div>
           <div class="canvas-wrap hidden" id="canvasWrap">
             <canvas id="editorCanvas" width="1448" height="1086"></canvas>
@@ -223,7 +201,7 @@
         </div>
         <div class="statusbar">
           <span id="canvasStatus">尚未加载模板</span>
-          <span id="selectionStatus">未选择文字框</span>
+          <span id="selectionStatus">未选择元素</span>
         </div>
       </section>
 
@@ -232,27 +210,36 @@
           <div class="section-heading compact">
             <div>
               <h2>属性</h2>
-              <p id="inspectorHint">加载模板后选择文字框</p>
+              <p id="inspectorHint">加载模板后选择元素</p>
             </div>
           </div>
           <div id="emptyInspector" class="empty-state">
             <div class="empty-icon">T</div>
-            <p>先加载模板，再切换到“位置编辑”并点击文字框。</p>
+            <p>先加载模板，再切换到“位置编辑”并点击文字或图片。</p>
           </div>
           <form id="inspectorForm" class="inspector-form hidden">
-            <label id="propTextLabel">内容
-              <textarea id="propText" rows="3"></textarea>
-            </label>
-            <div id="scheduleInspectorFields" class="schedule-inspector-fields hidden">
-              <div class="schedule-inspector-title" id="scheduleInspectorTitle">时段</div>
-              <label>时间
-                <input id="propTime" />
+            <div id="textInspectorFields" class="inspector-field-group">
+              <label id="propTextLabel">内容
+                <textarea id="propText" rows="3"></textarea>
               </label>
-              <label class="toggle-line">
-                <input type="checkbox" id="propShowTime" />
-                <span>该时段显示时间</span>
-              </label>
+              <div id="scheduleInspectorFields" class="schedule-inspector-fields hidden">
+                <div class="schedule-inspector-title" id="scheduleInspectorTitle">时段</div>
+                <label>时间
+                  <input id="propTime" />
+                </label>
+                <label class="toggle-line">
+                  <input type="checkbox" id="propShowTime" />
+                  <span>该时段显示时间</span>
+                </label>
+              </div>
             </div>
+
+            <div id="imageInspectorFields" class="image-inspector-fields hidden">
+              <strong>图片元素</strong>
+              <span id="imageInspectorName">已加载图片</span>
+              <p>拖动四角可等比例缩放，拖动上方圆点可旋转。</p>
+            </div>
+
             <div class="control-grid two-col no-margin-top">
               <label>X
                 <input id="propX" type="number" step="1" />
@@ -266,43 +253,52 @@
               <label>高度
                 <input id="propH" type="number" min="20" step="1" />
               </label>
-              <label>字号
-                <input id="propFontSize" type="number" min="8" max="200" />
-              </label>
-              <label>颜色
-                <input id="propColor" type="color" />
+              <label id="propRotationLabel" class="hidden">旋转角度
+                <input id="propRotation" type="number" step="1" />
               </label>
             </div>
-            <label>字体
-              <select id="propFontFamily">
-                <option value="Arial, sans-serif">Arial</option>
-                <option value="'Microsoft YaHei', 'Noto Sans SC', sans-serif">微软雅黑</option>
-                <option value="'Noto Serif SC', 'Songti SC', serif">宋体</option>
-                <option value="Georgia, serif">Georgia</option>
-              </select>
-            </label>
-            <div class="control-grid two-col no-margin-top">
-              <label>字重
-                <select id="propFontWeight">
-                  <option value="400">常规</option>
-                  <option value="600">半粗</option>
-                  <option value="700">粗体</option>
+
+            <div id="typographyFields" class="inspector-field-group">
+              <div class="control-grid two-col no-margin-top">
+                <label>字号
+                  <input id="propFontSize" type="number" min="8" max="200" />
+                </label>
+                <label>颜色
+                  <input id="propColor" type="color" />
+                </label>
+              </div>
+              <label>字体
+                <select id="propFontFamily">
+                  <option value="Arial, sans-serif">Arial</option>
+                  <option value="'Microsoft YaHei', 'Noto Sans SC', sans-serif">微软雅黑</option>
+                  <option value="'Noto Serif SC', 'Songti SC', serif">宋体</option>
+                  <option value="Georgia, serif">Georgia</option>
                 </select>
               </label>
-              <label>对齐
-                <select id="propAlign">
-                  <option value="left">左</option>
-                  <option value="center">居中</option>
-                  <option value="right">右</option>
-                </select>
-              </label>
+              <div class="control-grid two-col no-margin-top">
+                <label>字重
+                  <select id="propFontWeight">
+                    <option value="400">常规</option>
+                    <option value="600">半粗</option>
+                    <option value="700">粗体</option>
+                  </select>
+                </label>
+                <label>对齐
+                  <select id="propAlign">
+                    <option value="left">左</option>
+                    <option value="center">居中</option>
+                    <option value="right">右</option>
+                  </select>
+                </label>
+              </div>
             </div>
+
             <label class="toggle-line">
               <input type="checkbox" id="propLocked" />
               <span>锁定位置</span>
             </label>
             <div class="button-row">
-              <button type="button" class="button secondary" id="duplicateLayerBtn">复制文字框</button>
+              <button type="button" class="button secondary" id="duplicateLayerBtn">复制元素</button>
               <button type="button" class="button ghost danger" id="deleteLayerBtn">删除</button>
             </div>
           </form>
@@ -312,16 +308,17 @@
           <div class="section-heading compact">
             <div>
               <h2>图片模板</h2>
-              <p>应用不会预先放入图片，请先选择自己的周表底图。</p>
+              <p>这里选择或更换周表底图。</p>
             </div>
           </div>
           <div class="template-empty-card" id="templateStatusCard">
             <strong id="templateStatusTitle">尚未加载图片</strong>
             <span id="templateStatusText">加载后会自动建立 7 天 × 2 个时段的文字框</span>
           </div>
+          <p class="field-help">按住 Shift 再点“导出 PNG”，会只保存 JSON 编辑数据。</p>
           <label class="button secondary full file-button">
-            加载图片模板
-            <input id="templateInput" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+            加载或更换模板
+            <input id="templateInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
           </label>
         </section>
       </aside>

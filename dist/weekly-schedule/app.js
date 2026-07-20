@@ -5,10 +5,20 @@
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
   const deepClone = value => JSON.parse(JSON.stringify(value));
+  const degToRad = value => value * Math.PI / 180;
+  const radToDeg = value => value * 180 / Math.PI;
 
   const canvas = $('#editorCanvas');
   const ctx = canvas.getContext('2d', { alpha: true });
   const canvasStage = $('#canvasStage');
+
+  const PNG_DATA_KEY = 'lazy-pig-weekly';
+  const DESIGN_BASE_WIDTH = 1448;
+  const DESIGN_BASE_HEIGHT = 1086;
+  const DEFAULT_FONT_FAMILY = 'Arial, sans-serif';
+  const DEFAULT_FONT_WEIGHT = '600';
+  const DEFAULT_FONT_SIZE = 28;
+  const DEFAULT_TEXT_COLOR = '#20223b';
 
   const DAYS = [
     { key: 'mon', name: '周一' }, { key: 'tue', name: '周二' }, { key: 'wed', name: '周三' },
@@ -38,14 +48,6 @@
     evening: { y: 116, h: 42 }
   };
 
-  const DEFAULT_FONT_FAMILY = 'Arial, sans-serif';
-  const DEFAULT_FONT_WEIGHT = '600';
-  const DEFAULT_FONT_SIZE = 28;
-  const DEFAULT_TEXT_COLOR = '#20223b';
-  const LOCAL_PROJECT_KEY = 'lazy-pig-weekly-project';
-  const DESIGN_BASE_WIDTH = 1448;
-  const DESIGN_BASE_HEIGHT = 1086;
-
   const state = {
     mode: 'generate',
     zoom: 1,
@@ -55,7 +57,6 @@
     snapToGrid: true,
     selectedLayerId: null,
     drag: null,
-    templateId: null,
     templateName: '',
     templateDataUrl: null,
     templateImage: null,
@@ -64,24 +65,21 @@
     schedule: createDefaultSchedule(),
     textTemplate: '{内容}\n{时间}',
     history: [],
-    historyIndex: -1
+    historyIndex: -1,
+    imageCache: new Map(),
+    stageDragDepth: 0
   };
 
   function createEmptySlotEntry(overrides = {}) {
-    return {
-      content: '',
-      time: '',
-      showTime: true,
-      ...overrides
-    };
+    return { content: '', time: '', showTime: false, ...overrides };
   }
 
   function createDefaultSchedule() {
     const schedule = {};
     for (const day of DAYS) {
       schedule[day.key] = {
-        morning: createEmptySlotEntry({ time: '', showTime: false }),
-        evening: createEmptySlotEntry({ time: '', showTime: false })
+        morning: createEmptySlotEntry(),
+        evening: createEmptySlotEntry()
       };
     }
     return schedule;
@@ -90,8 +88,7 @@
   function ensureDaySchedule(dayKey) {
     state.schedule[dayKey] ||= {};
     for (const slot of SLOTS) {
-      const defaults = { time: '', showTime: false };
-      state.schedule[dayKey][slot.key] = createEmptySlotEntry({ ...defaults, ...(state.schedule[dayKey][slot.key] || {}) });
+      state.schedule[dayKey][slot.key] = createEmptySlotEntry(state.schedule[dayKey][slot.key] || {});
     }
     return state.schedule[dayKey];
   }
@@ -101,21 +98,24 @@
     return state.schedule[dayKey][slotKey];
   }
 
-  function getDefaultSlotRect(dayKey, slotKey) {
+  function getDefaultSlotRect(dayKey, slotKey, width = DESIGN_BASE_WIDTH, height = DESIGN_BASE_HEIGHT) {
     const base = DAY_BLOCKS[dayKey];
     const offset = DEFAULT_SLOT_OFFSETS[slotKey];
+    const scaleX = width / DESIGN_BASE_WIDTH;
+    const scaleY = height / DESIGN_BASE_HEIGHT;
     return {
-      x: base.x,
-      y: base.y + offset.y,
-      w: base.w,
-      h: offset.h
+      x: base.x * scaleX,
+      y: (base.y + offset.y) * scaleY,
+      w: base.w * scaleX,
+      h: offset.h * scaleY
     };
   }
 
-  function createScheduleLayer(dayKey, slotKey, overrides = {}) {
+  function createScheduleLayer(dayKey, slotKey, overrides = {}, width = DESIGN_BASE_WIDTH, height = DESIGN_BASE_HEIGHT) {
     const day = DAYS.find(item => item.key === dayKey);
     const slot = SLOTS.find(item => item.key === slotKey);
-    const rect = getDefaultSlotRect(dayKey, slotKey);
+    const rect = getDefaultSlotRect(dayKey, slotKey, width, height);
+    const fontScale = Math.sqrt((width / DESIGN_BASE_WIDTH) * (height / DESIGN_BASE_HEIGHT));
     return {
       id: `schedule-${dayKey}-${slotKey}`,
       name: `${day.name} · ${slot.name}`,
@@ -126,7 +126,8 @@
       y: rect.y,
       w: rect.w,
       h: rect.h,
-      fontSize: DEFAULT_FONT_SIZE,
+      rotation: 0,
+      fontSize: Math.max(8, DEFAULT_FONT_SIZE * fontScale),
       timeScale: 0.9,
       fontFamily: DEFAULT_FONT_FAMILY,
       fontWeight: DEFAULT_FONT_WEIGHT,
@@ -138,10 +139,10 @@
     };
   }
 
-  function createDefaultLayers() {
+  function createDefaultLayers(width = DESIGN_BASE_WIDTH, height = DESIGN_BASE_HEIGHT) {
     const layers = [];
     for (const day of DAYS) {
-      for (const slot of SLOTS) layers.push(createScheduleLayer(day.key, slot.key));
+      for (const slot of SLOTS) layers.push(createScheduleLayer(day.key, slot.key, {}, width, height));
     }
     return layers;
   }
@@ -155,34 +156,269 @@
     updateInspector();
     setTemplateReady(false);
     render();
-    pushHistory('初始化', { force: true });
+    resetHistory();
   }
 
-  function loadImage(url) {
-    return new Promise((resolve, reject) => {
-      const image = new Image();
-      try {
-        const resolved = new URL(url, window.location.href);
-        if (resolved.protocol === 'http:' || resolved.protocol === 'https:') image.crossOrigin = 'anonymous';
-      } catch (_) {
-        // Data URLs and local object URLs do not need a CORS mode.
+  function bindUI() {
+    $$('.mode-tab').forEach(tab => tab.addEventListener('click', () => setMode(tab.dataset.mode)));
+
+    $('#clearScheduleBtn').addEventListener('click', () => {
+      for (const day of DAYS) {
+        for (const slot of SLOTS) {
+          const entry = scheduleEntry(day.key, slot.key);
+          entry.content = '';
+          entry.showTime = false;
+        }
       }
-      image.decoding = 'async';
-      image.onload = () => resolve(image);
-      image.onerror = () => reject(new Error('无法读取图片'));
-      image.src = url;
+      syncScheduleForm();
+      pushHistory('清空周表内容');
+    });
+
+    $('#syncMorningTimeBtn').addEventListener('click', () => syncGlobalTime('morning'));
+    $('#syncEveningTimeBtn').addEventListener('click', () => syncGlobalTime('evening'));
+
+    $('#textTemplate').addEventListener('input', event => {
+      state.textTemplate = event.target.value;
+      renderLayerList();
+      updateInspector();
+      render();
+    });
+    $('#textTemplate').addEventListener('change', () => pushHistory('修改排列方式'));
+
+    $$('[data-text-template]').forEach(button => button.addEventListener('click', () => {
+      state.textTemplate = button.dataset.textTemplate === 'content-only' ? '{内容}' : '{内容}\n{时间}';
+      $('#textTemplate').value = state.textTemplate;
+      renderLayerList();
+      updateInspector();
+      render();
+      pushHistory('切换排列方式');
+    }));
+
+    $('#applyGlobalStyleBtn').addEventListener('click', applyGlobalStyle);
+
+    $('#showGuides').addEventListener('change', event => {
+      state.showGuides = event.target.checked;
+      render();
+      pushHistory('切换画布网格');
+    });
+    $('#showTextBoxGuides').addEventListener('change', event => {
+      state.showTextBoxGuides = event.target.checked;
+      render();
+      pushHistory('切换元素辅助线');
+    });
+    $('#snapToGrid').addEventListener('change', event => {
+      state.snapToGrid = event.target.checked;
+      pushHistory('切换网格吸附');
+    });
+
+    $('#addTextBtn').addEventListener('click', addTextLayer);
+    $('#addImageBtn').addEventListener('click', () => $('#imageElementInput').click());
+    $('#imageElementInput').addEventListener('change', async event => {
+      const file = event.target.files[0];
+      if (file) await addImageElementFromFile(file, null);
+      event.target.value = '';
+    });
+
+    $('#unlockAllBtn').addEventListener('click', () => setAllLocks(false));
+    $('#lockAllBtn').addEventListener('click', () => setAllLocks(true));
+    $('#resetLayoutBtn').addEventListener('click', resetLayout);
+    $$('[data-align]').forEach(button => button.addEventListener('click', () => autoAlign(button.dataset.align)));
+
+    $('#templateInput').addEventListener('change', async event => {
+      const file = event.target.files[0];
+      if (file) await loadTemplateFile(file, { replace: state.hasTemplate });
+      event.target.value = '';
+    });
+    $('#emptyUploadBtn').addEventListener('click', () => $('#templateInput').click());
+
+    $('#saveTemplateBtn').addEventListener('click', saveTemplatePng);
+    $('#exportBtn').addEventListener('click', event => {
+      if (event.shiftKey) exportJson();
+      else exportPng();
+    });
+
+    $('#undoBtn').addEventListener('click', undo);
+    $('#redoBtn').addEventListener('click', redo);
+
+    $('#zoomInBtn').addEventListener('click', () => setZoom(state.zoom + 0.1));
+    $('#zoomOutBtn').addEventListener('click', () => setZoom(state.zoom - 0.1));
+    $('#fitBtn').addEventListener('click', fitCanvas);
+    window.addEventListener('resize', debounce(fitCanvas, 120));
+
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerup', onPointerUp);
+    canvas.addEventListener('pointercancel', onPointerUp);
+    canvas.addEventListener('dblclick', event => {
+      if (state.mode !== 'layout') return;
+      const point = canvasPoint(event);
+      const layer = hitLayer(point.x, point.y);
+      if (layer && layer.role !== 'image') {
+        selectLayer(layer.id);
+        $('#propText').focus();
+      }
+    });
+
+    bindStageDrop();
+    bindInspector();
+    document.addEventListener('keydown', onKeyDown);
+  }
+
+  function bindStageDrop() {
+    canvasStage.addEventListener('dragenter', event => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      state.stageDragDepth += 1;
+      canvasStage.classList.add('dragover');
+    });
+    canvasStage.addEventListener('dragover', event => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+    });
+    canvasStage.addEventListener('dragleave', event => {
+      if (!hasFiles(event)) return;
+      state.stageDragDepth = Math.max(0, state.stageDragDepth - 1);
+      if (state.stageDragDepth === 0) canvasStage.classList.remove('dragover');
+    });
+    canvasStage.addEventListener('drop', async event => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      state.stageDragDepth = 0;
+      canvasStage.classList.remove('dragover');
+      const files = [...event.dataTransfer.files];
+      if (!files.length) return;
+      const file = files[0];
+      const point = state.hasTemplate ? canvasPointFromClient(event.clientX, event.clientY) : null;
+      await handleIncomingFile(file, point);
     });
   }
 
-  function resizeCanvasToImage(image) {
-    if (!image.naturalWidth || !image.naturalHeight) return;
-    canvas.width = image.naturalWidth;
-    canvas.height = image.naturalHeight;
-    $('#canvasStatus').textContent = `${canvas.width} × ${canvas.height} px`;
+  function hasFiles(event) {
+    return [...(event.dataTransfer?.types || [])].includes('Files');
   }
 
-  function snap(value) {
-    return state.snapToGrid ? Math.round(value / 4) * 4 : Math.round(value);
+  async function handleIncomingFile(file, point) {
+    if (!isImageFile(file)) {
+      toast('请拖入图片文件', true);
+      return;
+    }
+    if (!state.hasTemplate) await loadTemplateFile(file, { replace: false });
+    else await addImageElementFromFile(file, point);
+  }
+
+  function bindInspector() {
+    const commonBindings = [
+      ['propX', 'x'], ['propY', 'y'], ['propW', 'w'], ['propH', 'h']
+    ];
+
+    $('#propText').addEventListener('input', event => {
+      const layer = selectedLayer();
+      if (!layer || layer.role === 'image') return;
+      if (layer.role === 'schedule') scheduleEntry(layer.dayKey, layer.slotKey).content = event.target.value;
+      else layer.text = event.target.value;
+      updateRenderedScheduleText(layer.dayKey, layer.slotKey);
+      render();
+      renderLayerList();
+    });
+    $('#propText').addEventListener('change', () => pushHistory('修改文字'));
+
+    $('#propTime').addEventListener('input', event => {
+      const layer = selectedLayer();
+      if (!layer || layer.role !== 'schedule') return;
+      scheduleEntry(layer.dayKey, layer.slotKey).time = event.target.value;
+      updateRenderedScheduleText(layer.dayKey, layer.slotKey);
+      render();
+      renderLayerList();
+    });
+    $('#propTime').addEventListener('change', () => pushHistory('修改时间'));
+
+    $('#propShowTime').addEventListener('change', event => {
+      const layer = selectedLayer();
+      if (!layer || layer.role !== 'schedule') return;
+      scheduleEntry(layer.dayKey, layer.slotKey).showTime = event.target.checked;
+      updateRenderedScheduleText(layer.dayKey, layer.slotKey);
+      syncScheduleForm();
+      pushHistory('切换时间显示');
+    });
+
+    for (const [id, key] of commonBindings) {
+      const element = $(`#${id}`);
+      element.addEventListener('input', () => {
+        const layer = selectedLayer();
+        if (!layer) return;
+        let value = Number(element.value);
+        if (!Number.isFinite(value)) return;
+        if (key === 'x' || key === 'y') value = snap(value);
+        if (key === 'w' || key === 'h') value = Math.max(20, snap(value));
+
+        if (layer.role === 'image' && (key === 'w' || key === 'h')) {
+          const ratio = layer.aspectRatio || (layer.w / layer.h) || 1;
+          if (key === 'w') {
+            layer.w = value;
+            layer.h = Math.max(20, value / ratio);
+          } else {
+            layer.h = value;
+            layer.w = Math.max(20, value * ratio);
+          }
+        } else {
+          layer[key] = value;
+        }
+        constrainLayer(layer);
+        updateCoordinateRow(layer);
+        updateSelectionStatus();
+        render();
+      });
+      element.addEventListener('change', () => {
+        renderCoordinateEditor();
+        pushHistory('修改位置或大小');
+      });
+    }
+
+    $('#propRotation').addEventListener('input', event => {
+      const layer = selectedLayer();
+      if (!layer || layer.role !== 'image') return;
+      const value = Number(event.target.value);
+      if (!Number.isFinite(value)) return;
+      layer.rotation = normalizeAngle(value);
+      updateCoordinateRow(layer);
+      updateSelectionStatus();
+      render();
+    });
+    $('#propRotation').addEventListener('change', () => pushHistory('旋转图片'));
+
+    const textBindings = [
+      ['propFontSize', 'fontSize', value => clamp(Number(value), 8, 200)],
+      ['propColor', 'color', value => value],
+      ['propFontFamily', 'fontFamily', value => value],
+      ['propFontWeight', 'fontWeight', value => value],
+      ['propAlign', 'align', value => value]
+    ];
+
+    for (const [id, key, convert] of textBindings) {
+      const element = $(`#${id}`);
+      element.addEventListener('input', () => {
+        const layer = selectedLayer();
+        if (!layer || layer.role === 'image') return;
+        layer[key] = convert(element.value);
+        render();
+        renderLayerList();
+      });
+      element.addEventListener('change', () => pushHistory('修改文字样式'));
+    }
+
+    $('#propLocked').addEventListener('change', event => {
+      const layer = selectedLayer();
+      if (!layer) return;
+      layer.locked = event.target.checked;
+      renderLayerList();
+      renderCoordinateEditor();
+      render();
+      pushHistory('切换锁定');
+    });
+
+    $('#duplicateLayerBtn').addEventListener('click', duplicateSelectedLayer);
+    $('#deleteLayerBtn').addEventListener('click', deleteSelectedLayer);
   }
 
   function buildScheduleForm() {
@@ -208,14 +444,12 @@
     }
 
     $$('[data-schedule-field]', form).forEach(input => {
-      const field = input.dataset.scheduleField;
       input.addEventListener('input', event => {
-        const { day, slot } = event.target.dataset;
+        const { day, slot, scheduleField } = event.target.dataset;
         const entry = scheduleEntry(day, slot);
-        entry[field] = field === 'showTime' ? event.target.checked : event.target.value;
+        entry[scheduleField] = scheduleField === 'showTime' ? event.target.checked : event.target.value;
         updateRenderedScheduleText(day, slot);
         render();
-        saveLocalProject();
       });
       input.addEventListener('change', () => pushHistory('编辑周表内容'));
     });
@@ -226,8 +460,7 @@
       if (slotAction === 'rest') {
         entry.content = 'Zzz';
         entry.showTime = false;
-      }
-      if (slotAction === 'clear') {
+      } else {
         entry.content = '';
         entry.showTime = false;
       }
@@ -286,202 +519,43 @@
     renderCoordinateEditor();
     updateInspector();
     render();
-    saveLocalProject();
   }
 
   function syncGlobalTimeInputsFromSchedule() {
+    const morning = $('#globalMorningTimeValue');
+    const evening = $('#globalEveningTimeValue');
     const morningValue = scheduleEntry(DAYS[0].key, 'morning').time || '';
     const eveningValue = scheduleEntry(DAYS[0].key, 'evening').time || '';
-    const morningInput = $('#globalMorningTimeValue');
-    const eveningInput = $('#globalEveningTimeValue');
-    if (morningInput && document.activeElement !== morningInput) morningInput.value = morningValue;
-    if (eveningInput && document.activeElement !== eveningInput) eveningInput.value = eveningValue;
+    if (morning && document.activeElement !== morning) morning.value = morningValue;
+    if (evening && document.activeElement !== evening) evening.value = eveningValue;
   }
 
-  function bindUI() {
-    $$('.mode-tab').forEach(tab => tab.addEventListener('click', () => setMode(tab.dataset.mode)));
-
-    $('#clearScheduleBtn').addEventListener('click', () => {
-      for (const day of DAYS) {
-        for (const slot of SLOTS) {
-          const entry = scheduleEntry(day.key, slot.key);
-          entry.content = '';
-          entry.showTime = false;
-        }
-      }
-      syncScheduleForm();
-      pushHistory('清空周表内容');
-    });
-
-    $('#syncMorningTimeBtn').addEventListener('click', () => syncGlobalTime('morning'));
-    $('#syncEveningTimeBtn').addEventListener('click', () => syncGlobalTime('evening'));
-
-    $('#textTemplate').addEventListener('input', event => {
-      state.textTemplate = event.target.value;
-      renderLayerList();
-      updateInspector();
-      render();
-      saveLocalProject();
-    });
-    $('#textTemplate').addEventListener('change', () => pushHistory('修改文本模板'));
-    $$('[data-text-template]').forEach(button => button.addEventListener('click', () => {
-      state.textTemplate = button.dataset.textTemplate === 'content-only' ? '{内容}' : '{内容}\n{时间}';
-      $('#textTemplate').value = state.textTemplate;
-      renderLayerList();
-      updateInspector();
-      render();
-      pushHistory('切换文本模板');
-    }));
-
-    $('#applyGlobalStyleBtn').addEventListener('click', applyGlobalStyle);
-
-    $('#showGuides').addEventListener('change', event => { state.showGuides = event.target.checked; render(); });
-    $('#showTextBoxGuides').addEventListener('change', event => { state.showTextBoxGuides = event.target.checked; render(); });
-    $('#snapToGrid').addEventListener('change', event => { state.snapToGrid = event.target.checked; });
-    $('#addTextBtn').addEventListener('click', addTextLayer);
-    $('#unlockAllBtn').addEventListener('click', () => setAllLocks(false));
-    $('#lockAllBtn').addEventListener('click', () => setAllLocks(true));
-    $('#resetLayoutBtn').addEventListener('click', resetLayout);
-    $$('[data-align]').forEach(button => button.addEventListener('click', () => autoAlign(button.dataset.align)));
-
-    $('#pngDropZone').addEventListener('click', () => $('#pngImportInput').click());
-    $('#pngDropZone').addEventListener('keydown', event => {
-      if (event.key === 'Enter' || event.key === ' ') $('#pngImportInput').click();
-    });
-    $('#pngDropZone').addEventListener('dragover', event => {
-      event.preventDefault();
-      event.currentTarget.classList.add('dragover');
-    });
-    $('#pngDropZone').addEventListener('dragleave', event => event.currentTarget.classList.remove('dragover'));
-    $('#pngDropZone').addEventListener('drop', event => {
-      event.preventDefault();
-      event.currentTarget.classList.remove('dragover');
-      const file = event.dataTransfer.files[0];
-      if (file) importPng(file);
-    });
-    $('#pngImportInput').addEventListener('change', event => {
-      const file = event.target.files[0];
-      if (file) importPng(file);
-      event.target.value = '';
-    });
-    $('#copyMetadataBtn').addEventListener('click', copyMetadata);
-    $('#downloadJsonBtn').addEventListener('click', downloadMetadataJson);
-
-    $('#templateInput').addEventListener('change', event => {
-      const file = event.target.files[0];
-      if (file) loadCustomTemplate(file);
-      event.target.value = '';
-    });
-    $('#emptyUploadBtn').addEventListener('click', () => $('#templateInput').click());
-
-    $('#exportBtn').addEventListener('click', exportPng);
-    $('#exportTemplateBtn').addEventListener('click', exportTemplatePng);
-    $('#exportTemplateDataBtn').addEventListener('click', exportTemplatePng);
-    $('#undoBtn').addEventListener('click', undo);
-    $('#redoBtn').addEventListener('click', redo);
-
-    $('#zoomInBtn').addEventListener('click', () => setZoom(state.zoom + 0.1));
-    $('#zoomOutBtn').addEventListener('click', () => setZoom(state.zoom - 0.1));
-    $('#fitBtn').addEventListener('click', fitCanvas);
-    window.addEventListener('resize', debounce(fitCanvas, 120));
-
-    canvas.addEventListener('pointerdown', onPointerDown);
-    canvas.addEventListener('pointermove', onPointerMove);
-    canvas.addEventListener('pointerup', onPointerUp);
-    canvas.addEventListener('pointercancel', onPointerUp);
-    canvas.addEventListener('dblclick', event => {
-      if (state.mode !== 'layout') return;
-      const point = canvasPoint(event);
-      const layer = hitLayer(point.x, point.y);
-      if (layer) {
-        selectLayer(layer.id);
-        $('#propText').focus();
-      }
-    });
-
-    bindInspector();
-    document.addEventListener('keydown', onKeyDown);
+  function syncGlobalTime(slotKey) {
+    const input = slotKey === 'morning' ? $('#globalMorningTimeValue') : $('#globalEveningTimeValue');
+    for (const day of DAYS) scheduleEntry(day.key, slotKey).time = input.value;
+    syncScheduleForm();
+    pushHistory(`同步${slotKey === 'morning' ? '早播' : '晚播'}时间`);
+    toast(`${slotKey === 'morning' ? '早播' : '晚播'}时间已同步`);
   }
 
-  function bindInspector() {
-    const geometryBindings = [
-      ['propX', 'x', Number], ['propY', 'y', Number], ['propW', 'w', Number], ['propH', 'h', Number],
-      ['propFontSize', 'fontSize', Number], ['propColor', 'color', value => value],
-      ['propFontFamily', 'fontFamily', value => value], ['propFontWeight', 'fontWeight', value => value],
-      ['propAlign', 'align', value => value]
-    ];
-
-    $('#propText').addEventListener('input', event => {
-      const layer = selectedLayer();
-      if (!layer) return;
-      if (layer.role === 'schedule') scheduleEntry(layer.dayKey, layer.slotKey).content = event.target.value;
-      else layer.text = event.target.value;
-      if (layer.role === 'schedule') updateRenderedScheduleText(layer.dayKey, layer.slotKey);
-      render();
-      renderLayerList();
-      saveLocalProject();
-    });
-    $('#propText').addEventListener('change', () => pushHistory('修改内容'));
-
-    $('#propTime').addEventListener('input', event => {
-      const layer = selectedLayer();
-      if (!layer || layer.role !== 'schedule') return;
-      scheduleEntry(layer.dayKey, layer.slotKey).time = event.target.value;
-      updateRenderedScheduleText(layer.dayKey, layer.slotKey);
-      render();
-      renderLayerList();
-      saveLocalProject();
-    });
-    $('#propTime').addEventListener('change', () => pushHistory('修改时间'));
-
-    $('#propShowTime').addEventListener('change', event => {
-      const layer = selectedLayer();
-      if (!layer || layer.role !== 'schedule') return;
-      scheduleEntry(layer.dayKey, layer.slotKey).showTime = event.target.checked;
-      updateRenderedScheduleText(layer.dayKey, layer.slotKey);
-      render();
-      renderLayerList();
-      syncScheduleForm();
-      pushHistory('切换时间显示');
-    });
-
-    for (const [id, key, convert] of geometryBindings) {
-      const el = $(`#${id}`);
-      el.addEventListener('input', () => {
-        const layer = selectedLayer();
-        if (!layer) return;
-        let value = convert(el.value);
-        if (['x', 'y'].includes(key)) value = snap(value);
-        if (['w', 'h'].includes(key)) value = Math.max(20, snap(value));
-        if (key === 'fontSize') value = clamp(value, 8, 200);
-        layer[key] = value;
-        constrainLayer(layer);
-        render();
-        renderLayerList();
-        updateSelectionStatus();
-        saveLocalProject();
-      });
-      el.addEventListener('change', () => {
-        renderCoordinateEditor();
-        pushHistory(`修改${key}`);
-      });
-    }
-
-    $('#propLocked').addEventListener('change', event => {
-      const layer = selectedLayer();
-      if (!layer) return;
-      layer.locked = event.target.checked;
-      renderLayerList();
-      renderCoordinateEditor();
-      render();
-      pushHistory('切换图层锁定');
-    });
-
-    $('#duplicateLayerBtn').addEventListener('click', duplicateSelectedLayer);
-    $('#deleteLayerBtn').addEventListener('click', deleteSelectedLayer);
+  function applyGlobalStyle() {
+    const style = {
+      fontFamily: $('#globalFontFamily').value,
+      fontWeight: $('#globalFontWeight').value,
+      fontSize: clamp(Number($('#globalFontSize').value), 8, 200),
+      color: $('#globalColor').value
+    };
+    state.layers.filter(layer => layer.role === 'schedule').forEach(layer => Object.assign(layer, style));
+    renderLayerList();
+    renderCoordinateEditor();
+    updateInspector();
+    render();
+    pushHistory('应用统一文字样式');
+    toast('周表文字样式已更新');
   }
 
   function setMode(mode) {
+    if (!state.hasTemplate) return;
     state.mode = mode;
     $$('.mode-tab').forEach(tab => tab.classList.toggle('active', tab.dataset.mode === mode));
     $$('[data-panel]').forEach(panel => panel.classList.toggle('active', panel.dataset.panel === mode));
@@ -490,45 +564,19 @@
     render();
   }
 
-  function syncGlobalTime(slotKey) {
-    const inputId = slotKey === 'morning' ? '#globalMorningTimeValue' : '#globalEveningTimeValue';
-    const value = $(inputId).value;
-    for (const day of DAYS) scheduleEntry(day.key, slotKey).time = value;
-    syncScheduleForm();
-    pushHistory(`同步${slotKey === 'morning' ? '早播' : '晚播'}时间`);
-    toast(`${slotKey === 'morning' ? '早播' : '晚播'}时间已同步到全部日期`);
-  }
-
-  function applyGlobalStyle() {
-    const fontFamily = $('#globalFontFamily').value;
-    const fontWeight = $('#globalFontWeight').value;
-    const fontSize = Number($('#globalFontSize').value);
-    const color = $('#globalColor').value;
-    state.layers.filter(layer => layer.role === 'schedule').forEach(layer => {
-      layer.fontFamily = fontFamily;
-      layer.fontWeight = fontWeight;
-      layer.fontSize = fontSize;
-      layer.color = color;
-    });
-    render();
-    renderLayerList();
-    renderCoordinateEditor();
-    updateInspector();
-    pushHistory('应用统一样式');
-    toast('周表文字样式已更新');
-  }
-
   function addTextLayer() {
-    const index = state.layers.filter(layer => layer.role === 'custom').length + 1;
+    if (!state.hasTemplate) return;
+    const count = state.layers.filter(layer => layer.role === 'custom').length + 1;
     const layer = {
-      id: `custom-${Date.now()}`,
-      name: `自定义文本 ${index}`,
+      id: uniqueId('text'),
+      name: `自定义文字 ${count}`,
       role: 'custom',
       text: '双击编辑文字',
       x: Math.round(canvas.width / 2 - 120),
       y: Math.round(canvas.height / 2 - 30),
       w: 240,
       h: 60,
+      rotation: 0,
       fontSize: 32,
       fontFamily: "'Microsoft YaHei', 'Noto Sans SC', sans-serif",
       fontWeight: '600',
@@ -538,11 +586,62 @@
       visible: true
     };
     state.layers.push(layer);
+    setMode('layout');
     selectLayer(layer.id);
     renderLayerList();
     renderCoordinateEditor();
     render();
-    pushHistory('新增文本图层');
+    pushHistory('新增文字');
+  }
+
+  async function addImageElementFromFile(file, point) {
+    if (!state.hasTemplate) {
+      await loadTemplateFile(file, { replace: false });
+      return;
+    }
+    if (!isImageFile(file)) {
+      toast('请选择图片文件', true);
+      return;
+    }
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      const image = await loadImage(dataUrl);
+      state.imageCache.set(dataUrl, image);
+
+      const maxW = canvas.width * 0.36;
+      const maxH = canvas.height * 0.36;
+      const scale = Math.min(maxW / image.naturalWidth, maxH / image.naturalHeight, 1);
+      const w = Math.max(20, image.naturalWidth * scale);
+      const h = Math.max(20, image.naturalHeight * scale);
+      const center = point || { x: canvas.width / 2, y: canvas.height / 2 };
+      const x = clamp(center.x - w / 2, 0, Math.max(0, canvas.width - w));
+      const y = clamp(center.y - h / 2, 0, Math.max(0, canvas.height - h));
+      const count = state.layers.filter(layer => layer.role === 'image').length + 1;
+      const layer = {
+        id: uniqueId('image'),
+        name: file.name || `图片 ${count}`,
+        role: 'image',
+        src: dataUrl,
+        x,
+        y,
+        w,
+        h,
+        aspectRatio: image.naturalWidth / image.naturalHeight,
+        rotation: 0,
+        locked: false,
+        visible: true
+      };
+      state.layers.push(layer);
+      setMode('layout');
+      selectLayer(layer.id);
+      renderLayerList();
+      renderCoordinateEditor();
+      render();
+      pushHistory('新增图片');
+      toast('图片已添加，可拖动、缩放和旋转');
+    } catch (error) {
+      toast(`图片添加失败：${error.message}`, true);
+    }
   }
 
   function setAllLocks(locked) {
@@ -551,49 +650,49 @@
     renderCoordinateEditor();
     updateInspector();
     render();
-    pushHistory(locked ? '锁定全部图层' : '解锁全部图层');
-    toast(locked ? '所有文字框已锁定' : '所有文字框已解锁');
+    pushHistory(locked ? '锁定全部元素' : '解锁全部元素');
+    toast(locked ? '所有元素已锁定' : '所有元素已解锁');
   }
 
   function resetLayout() {
-    const customLayers = state.layers.filter(layer => layer.role === 'custom');
-    state.layers = [...createDefaultLayers(), ...customLayers];
+    const otherLayers = state.layers.filter(layer => layer.role !== 'schedule');
+    state.layers = [...createDefaultLayers(canvas.width, canvas.height), ...otherLayers];
     state.selectedLayerId = null;
     renderLayerList();
     renderCoordinateEditor();
     updateInspector();
     render();
-    pushHistory('恢复默认位置');
+    pushHistory('恢复周表文字默认位置');
   }
 
   function compileScheduleLines(dayKey, slotKey) {
     const entry = scheduleEntry(dayKey, slotKey);
-    const hasContent = String(entry.content || '').trim().length > 0;
-    const canShowTime = hasContent && entry.showTime && String(entry.time || '').trim().length > 0;
-    const template = String(state.textTemplate || '{内容}');
-    const result = [];
+    const content = String(entry.content || '');
+    const time = String(entry.time || '');
+    const hasContent = content.trim().length > 0;
+    const canShowTime = hasContent && entry.showTime && time.trim().length > 0;
+    if (!hasContent) return [];
 
-    for (const templateLine of template.split('\n')) {
+    const result = [];
+    for (const templateLine of String(state.textTemplate || '{内容}').split('\n')) {
       const containsTime = templateLine.includes('{时间}');
       const containsContent = templateLine.includes('{内容}');
       if (containsTime && !canShowTime) continue;
       if (containsContent && !hasContent) continue;
-
       const replaced = templateLine
-        .replaceAll('{内容}', hasContent ? String(entry.content) : '')
-        .replaceAll('{时间}', canShowTime ? String(entry.time) : '');
-
+        .replaceAll('{内容}', content)
+        .replaceAll('{时间}', canShowTime ? time : '');
       for (const line of replaced.split('\n')) {
         if (line.trim()) result.push({ text: line, kind: containsTime && !containsContent ? 'time' : 'content' });
       }
     }
-
     return result;
   }
 
   function renderedLayerText(layer) {
     if (layer.role === 'schedule') return compileScheduleLines(layer.dayKey, layer.slotKey).map(item => item.text).join(' / ');
-    return layer.text || '';
+    if (layer.role === 'custom') return layer.text || '';
+    return `图片 · ${Math.round(layer.rotation || 0)}°`;
   }
 
   function updateRenderedScheduleText(dayKey, slotKey) {
@@ -601,42 +700,44 @@
     const layer = state.layers.find(item => item.role === 'schedule' && item.dayKey === dayKey && item.slotKey === slotKey);
     if (layer) updateLayerListText(layer.id);
 
-    const inputContent = $(`[data-schedule-field="content"][data-day="${dayKey}"][data-slot="${slotKey}"]`);
-    const inputTime = $(`[data-schedule-field="time"][data-day="${dayKey}"][data-slot="${slotKey}"]`);
-    const inputShow = $(`[data-schedule-field="showTime"][data-day="${dayKey}"][data-slot="${slotKey}"]`);
+    const contentInput = $(`[data-schedule-field="content"][data-day="${dayKey}"][data-slot="${slotKey}"]`);
+    const timeInput = $(`[data-schedule-field="time"][data-day="${dayKey}"][data-slot="${slotKey}"]`);
+    const showInput = $(`[data-schedule-field="showTime"][data-day="${dayKey}"][data-slot="${slotKey}"]`);
     const entry = scheduleEntry(dayKey, slotKey);
-
-    if (inputContent && document.activeElement !== inputContent) inputContent.value = entry.content;
-    if (inputTime && document.activeElement !== inputTime) inputTime.value = entry.time;
-    if (inputShow) inputShow.checked = Boolean(entry.showTime);
-
+    if (contentInput && document.activeElement !== contentInput) contentInput.value = entry.content;
+    if (timeInput && document.activeElement !== timeInput) timeInput.value = entry.time;
+    if (showInput) showInput.checked = Boolean(entry.showTime);
     syncGlobalTimeInputsFromSchedule();
   }
 
   function render() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (!state.hasTemplate) return;
-    const base = state.templateImage;
-    if (base?.complete && base.naturalWidth) ctx.drawImage(base, 0, 0, canvas.width, canvas.height);
-    for (const layer of state.layers) if (layer.visible) drawTextLayer(ctx, layer);
+    if (state.templateImage?.complete && state.templateImage.naturalWidth) {
+      ctx.drawImage(state.templateImage, 0, 0, canvas.width, canvas.height);
+    }
+    for (const layer of state.layers) {
+      if (layer.visible) drawLayer(ctx, layer);
+    }
     if (state.mode === 'layout' && state.showGuides) drawGuides();
-    if (state.mode === 'layout' && state.showTextBoxGuides) drawTextBoxGuides();
+    if (state.mode === 'layout' && state.showTextBoxGuides) drawElementGuides();
     if (state.mode === 'layout' && selectedLayer()) drawSelection(selectedLayer());
   }
 
-  function composeCanvas(includeText) {
-    if (!state.hasTemplate) throw new Error('请先加载图片模板');
-    const output = document.createElement('canvas');
-    output.width = canvas.width;
-    output.height = canvas.height;
-    const outputCtx = output.getContext('2d', { alpha: true });
-    if (state.templateImage?.complete && state.templateImage.naturalWidth) {
-      outputCtx.drawImage(state.templateImage, 0, 0, output.width, output.height);
-    }
-    if (includeText) {
-      for (const layer of state.layers) if (layer.visible) drawTextLayer(outputCtx, layer);
-    }
-    return output;
+  function drawLayer(targetCtx, layer) {
+    if (layer.role === 'image') drawImageLayer(targetCtx, layer);
+    else drawTextLayer(targetCtx, layer);
+  }
+
+  function drawImageLayer(targetCtx, layer) {
+    const image = state.imageCache.get(layer.src);
+    if (!image?.complete || !image.naturalWidth) return;
+    const center = layerCenter(layer);
+    targetCtx.save();
+    targetCtx.translate(center.x, center.y);
+    targetCtx.rotate(degToRad(layer.rotation || 0));
+    targetCtx.drawImage(image, -layer.w / 2, -layer.h / 2, layer.w, layer.h);
+    targetCtx.restore();
   }
 
   function drawTextLayer(targetCtx, layer) {
@@ -664,7 +765,6 @@
       targetCtx.font = `${layer.fontWeight} ${fontSize}px ${layer.fontFamily}`;
       targetCtx.fillText(line.text, x, yPositions[index]);
     });
-
     targetCtx.restore();
   }
 
@@ -703,7 +803,7 @@
     ctx.restore();
   }
 
-  function drawTextBoxGuides() {
+  function drawElementGuides() {
     const selected = selectedLayer();
     ctx.save();
     ctx.lineWidth = 1;
@@ -713,42 +813,56 @@
       const isSelected = selected?.id === layer.id;
       ctx.strokeStyle = isSelected ? 'rgba(69, 73, 185, .88)' : 'rgba(77, 84, 210, .34)';
       ctx.setLineDash(layer.locked ? [5, 4] : []);
-      ctx.strokeRect(layer.x, layer.y, layer.w, layer.h);
-
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(layer.x, layer.y + layer.h / 2);
-      ctx.lineTo(layer.x + layer.w, layer.y + layer.h / 2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(layer.x + layer.w / 2, layer.y);
-      ctx.lineTo(layer.x + layer.w / 2, layer.y + layer.h);
-      ctx.stroke();
+      if (layer.role === 'image') {
+        drawRotatedRect(ctx, layer);
+        drawRotatedCenterCross(ctx, layer);
+      } else {
+        ctx.strokeRect(layer.x, layer.y, layer.w, layer.h);
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(layer.x, layer.y + layer.h / 2);
+        ctx.lineTo(layer.x + layer.w, layer.y + layer.h / 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(layer.x + layer.w / 2, layer.y);
+        ctx.lineTo(layer.x + layer.w / 2, layer.y + layer.h);
+        ctx.stroke();
+      }
     }
 
     if (selected) {
-      const centerX = selected.x + selected.w / 2;
-      const centerY = selected.y + selected.h / 2;
+      const center = layerCenter(selected);
       ctx.strokeStyle = 'rgba(49, 57, 170, .62)';
       ctx.lineWidth = 1.25;
       ctx.setLineDash([10, 7]);
-      ctx.beginPath();
-      ctx.moveTo(centerX, 0);
-      ctx.lineTo(centerX, canvas.height);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(0, centerY);
-      ctx.lineTo(canvas.width, centerY);
-      ctx.stroke();
-
+      ctx.beginPath(); ctx.moveTo(center.x, 0); ctx.lineTo(center.x, canvas.height); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, center.y); ctx.lineTo(canvas.width, center.y); ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = '#4549b9';
-      ctx.beginPath();
-      ctx.arc(centerX, centerY, 3.5, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.beginPath(); ctx.arc(center.x, center.y, 3.5, 0, Math.PI * 2); ctx.fill();
     }
-
     ctx.restore();
+  }
+
+  function drawRotatedRect(targetCtx, layer) {
+    const corners = layerCorners(layer);
+    targetCtx.beginPath();
+    targetCtx.moveTo(corners[0].x, corners[0].y);
+    for (let index = 1; index < corners.length; index++) targetCtx.lineTo(corners[index].x, corners[index].y);
+    targetCtx.closePath();
+    targetCtx.stroke();
+  }
+
+  function drawRotatedCenterCross(targetCtx, layer) {
+    const center = layerCenter(layer);
+    const horizontalStart = localToWorld(layer, -layer.w / 2, 0);
+    const horizontalEnd = localToWorld(layer, layer.w / 2, 0);
+    const verticalStart = localToWorld(layer, 0, -layer.h / 2);
+    const verticalEnd = localToWorld(layer, 0, layer.h / 2);
+    targetCtx.setLineDash([4, 4]);
+    targetCtx.beginPath(); targetCtx.moveTo(horizontalStart.x, horizontalStart.y); targetCtx.lineTo(horizontalEnd.x, horizontalEnd.y); targetCtx.stroke();
+    targetCtx.beginPath(); targetCtx.moveTo(verticalStart.x, verticalStart.y); targetCtx.lineTo(verticalEnd.x, verticalEnd.y); targetCtx.stroke();
+    targetCtx.beginPath(); targetCtx.arc(center.x, center.y, 2, 0, Math.PI * 2); targetCtx.fill();
   }
 
   function drawSelection(layer) {
@@ -757,53 +871,147 @@
     ctx.fillStyle = 'rgba(77, 84, 210, .08)';
     ctx.lineWidth = 2;
     ctx.setLineDash(layer.locked ? [6, 5] : []);
-    ctx.fillRect(layer.x, layer.y, layer.w, layer.h);
-    ctx.strokeRect(layer.x, layer.y, layer.w, layer.h);
-    ctx.setLineDash([]);
-    if (!layer.locked) {
-      for (const handle of selectionHandles(layer)) {
-        ctx.fillStyle = '#fff';
+
+    if (layer.role === 'image') {
+      const corners = layerCorners(layer);
+      ctx.beginPath();
+      ctx.moveTo(corners[0].x, corners[0].y);
+      corners.slice(1).forEach(point => ctx.lineTo(point.x, point.y));
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (!layer.locked) {
+        const handles = selectionHandles(layer);
+        const rotateHandle = handles.find(handle => handle.name === 'rotate');
+        const topCenter = localToWorld(layer, 0, -layer.h / 2);
         ctx.strokeStyle = '#4d54d2';
-        ctx.lineWidth = 2;
-        ctx.fillRect(handle.x - 5, handle.y - 5, 10, 10);
-        ctx.strokeRect(handle.x - 5, handle.y - 5, 10, 10);
+        ctx.beginPath(); ctx.moveTo(topCenter.x, topCenter.y); ctx.lineTo(rotateHandle.x, rotateHandle.y); ctx.stroke();
+        for (const handle of handles) drawHandle(handle, handle.name === 'rotate');
       }
+      const labelPoint = corners.reduce((best, point) => point.y < best.y ? point : best, corners[0]);
+      drawSelectionLabel(layer, labelPoint.x, Math.max(16, labelPoint.y - 8));
+    } else {
+      ctx.fillRect(layer.x, layer.y, layer.w, layer.h);
+      ctx.strokeRect(layer.x, layer.y, layer.w, layer.h);
+      ctx.setLineDash([]);
+      if (!layer.locked) selectionHandles(layer).forEach(handle => drawHandle(handle, false));
+      drawSelectionLabel(layer, layer.x, Math.max(16, layer.y - 7));
     }
+    ctx.restore();
+  }
+
+  function drawHandle(handle, round) {
+    ctx.fillStyle = '#fff';
+    ctx.strokeStyle = '#4d54d2';
+    ctx.lineWidth = 2;
+    if (round) {
+      ctx.beginPath(); ctx.arc(handle.x, handle.y, 6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    } else {
+      ctx.fillRect(handle.x - 5, handle.y - 5, 10, 10);
+      ctx.strokeRect(handle.x - 5, handle.y - 5, 10, 10);
+    }
+  }
+
+  function drawSelectionLabel(layer, x, y) {
     ctx.font = '600 14px Arial';
     ctx.fillStyle = '#343aa8';
     ctx.textBaseline = 'bottom';
     ctx.textAlign = 'left';
-    ctx.fillText(`${Math.round(layer.x)}, ${Math.round(layer.y)} · ${Math.round(layer.w)} × ${Math.round(layer.h)}`, layer.x, Math.max(15, layer.y - 7));
-    ctx.restore();
+    const angle = layer.role === 'image' ? ` · ${Math.round(layer.rotation || 0)}°` : '';
+    ctx.fillText(`${Math.round(layer.x)}, ${Math.round(layer.y)} · ${Math.round(layer.w)} × ${Math.round(layer.h)}${angle}`, x, y);
   }
 
-  function selectionHandles(layer) {
-    return [
-      { name: 'nw', x: layer.x, y: layer.y }, { name: 'ne', x: layer.x + layer.w, y: layer.y },
-      { name: 'sw', x: layer.x, y: layer.y + layer.h }, { name: 'se', x: layer.x + layer.w, y: layer.y + layer.h }
-    ];
+  function layerCenter(layer) {
+    return { x: layer.x + layer.w / 2, y: layer.y + layer.h / 2 };
   }
 
-  function canvasPoint(event) {
-    const rect = canvas.getBoundingClientRect();
+  function localToWorld(layer, localX, localY) {
+    const center = layerCenter(layer);
+    const angle = degToRad(layer.rotation || 0);
     return {
-      x: (event.clientX - rect.left) * canvas.width / rect.width,
-      y: (event.clientY - rect.top) * canvas.height / rect.height
+      x: center.x + localX * Math.cos(angle) - localY * Math.sin(angle),
+      y: center.y + localX * Math.sin(angle) + localY * Math.cos(angle)
     };
   }
 
+  function worldToLocal(layer, worldX, worldY) {
+    const center = layerCenter(layer);
+    const angle = -degToRad(layer.rotation || 0);
+    const dx = worldX - center.x;
+    const dy = worldY - center.y;
+    return {
+      x: dx * Math.cos(angle) - dy * Math.sin(angle),
+      y: dx * Math.sin(angle) + dy * Math.cos(angle)
+    };
+  }
+
+  function layerCorners(layer) {
+    if (layer.role !== 'image') {
+      return [
+        { x: layer.x, y: layer.y },
+        { x: layer.x + layer.w, y: layer.y },
+        { x: layer.x + layer.w, y: layer.y + layer.h },
+        { x: layer.x, y: layer.y + layer.h }
+      ];
+    }
+    return [
+      localToWorld(layer, -layer.w / 2, -layer.h / 2),
+      localToWorld(layer, layer.w / 2, -layer.h / 2),
+      localToWorld(layer, layer.w / 2, layer.h / 2),
+      localToWorld(layer, -layer.w / 2, layer.h / 2)
+    ];
+  }
+
+  function selectionHandles(layer) {
+    if (layer.role === 'image') {
+      const corners = layerCorners(layer);
+      return [
+        { name: 'nw', ...corners[0] },
+        { name: 'ne', ...corners[1] },
+        { name: 'se', ...corners[2] },
+        { name: 'sw', ...corners[3] },
+        { name: 'rotate', ...localToWorld(layer, 0, -layer.h / 2 - 34) }
+      ];
+    }
+    return [
+      { name: 'nw', x: layer.x, y: layer.y },
+      { name: 'ne', x: layer.x + layer.w, y: layer.y },
+      { name: 'sw', x: layer.x, y: layer.y + layer.h },
+      { name: 'se', x: layer.x + layer.w, y: layer.y + layer.h }
+    ];
+  }
+
   function hitLayer(x, y) {
-    for (let i = state.layers.length - 1; i >= 0; i--) {
-      const layer = state.layers[i];
+    for (let index = state.layers.length - 1; index >= 0; index--) {
+      const layer = state.layers[index];
       if (!layer.visible) continue;
-      if (x >= layer.x && x <= layer.x + layer.w && y >= layer.y && y <= layer.y + layer.h) return layer;
+      if (layer.role === 'image') {
+        const local = worldToLocal(layer, x, y);
+        if (Math.abs(local.x) <= layer.w / 2 && Math.abs(local.y) <= layer.h / 2) return layer;
+      } else if (x >= layer.x && x <= layer.x + layer.w && y >= layer.y && y <= layer.y + layer.h) {
+        return layer;
+      }
     }
     return null;
   }
 
   function hitHandle(layer, x, y) {
-    const radius = 12;
-    return selectionHandles(layer).find(handle => Math.abs(x - handle.x) <= radius && Math.abs(y - handle.y) <= radius) || null;
+    const radius = 14;
+    return selectionHandles(layer).find(handle => Math.hypot(x - handle.x, y - handle.y) <= radius) || null;
+  }
+
+  function canvasPoint(event) {
+    return canvasPointFromClient(event.clientX, event.clientY);
+  }
+
+  function canvasPointFromClient(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: clamp((clientX - rect.left) * canvas.width / rect.width, 0, canvas.width),
+      y: clamp((clientY - rect.top) * canvas.height / rect.height, 0, canvas.height)
+    };
   }
 
   function onPointerDown(event) {
@@ -811,11 +1019,37 @@
     const point = canvasPoint(event);
     const current = selectedLayer();
     const handle = current && !current.locked ? hitHandle(current, point.x, point.y) : null;
+
     if (handle) {
-      state.drag = { type: 'resize', handle: handle.name, startX: point.x, startY: point.y, initial: deepClone(current) };
+      if (current.role === 'image' && handle.name === 'rotate') {
+        const center = layerCenter(current);
+        state.drag = {
+          type: 'rotate-image',
+          center,
+          startAngle: Math.atan2(point.y - center.y, point.x - center.x),
+          initialRotation: current.rotation || 0
+        };
+      } else if (current.role === 'image') {
+        const center = layerCenter(current);
+        state.drag = {
+          type: 'scale-image',
+          center,
+          startDistance: Math.max(1, Math.hypot(point.x - center.x, point.y - center.y)),
+          initial: deepClone(current)
+        };
+      } else {
+        state.drag = {
+          type: 'resize-text',
+          handle: handle.name,
+          startX: point.x,
+          startY: point.y,
+          initial: deepClone(current)
+        };
+      }
       canvas.setPointerCapture(event.pointerId);
       return;
     }
+
     const layer = hitLayer(point.x, point.y);
     if (!layer) {
       selectLayer(null);
@@ -823,7 +1057,12 @@
     }
     selectLayer(layer.id);
     if (layer.locked) return;
-    state.drag = { type: 'move', startX: point.x, startY: point.y, initial: deepClone(layer) };
+    state.drag = {
+      type: 'move',
+      startX: point.x,
+      startY: point.y,
+      initial: deepClone(layer)
+    };
     canvas.setPointerCapture(event.pointerId);
   }
 
@@ -832,49 +1071,78 @@
     const point = canvasPoint(event);
     const layer = selectedLayer();
     if (!layer) return;
-    const dx = point.x - state.drag.startX;
-    const dy = point.y - state.drag.startY;
-    const initial = state.drag.initial;
 
     if (state.drag.type === 'move') {
-      layer.x = clamp(snap(initial.x + dx), 0, canvas.width - layer.w);
-      layer.y = clamp(snap(initial.y + dy), 0, canvas.height - layer.h);
-    } else {
-      let x = initial.x;
-      let y = initial.y;
-      let w = initial.w;
-      let h = initial.h;
-      const handle = state.drag.handle;
-      if (handle.includes('e')) w = Math.max(20, snap(initial.w + dx));
-      if (handle.includes('s')) h = Math.max(20, snap(initial.h + dy));
-      if (handle.includes('w')) {
-        x = snap(initial.x + dx);
-        w = Math.max(20, snap(initial.w - dx));
-        if (w === 20) x = initial.x + initial.w - 20;
-      }
-      if (handle.includes('n')) {
-        y = snap(initial.y + dy);
-        h = Math.max(20, snap(initial.h - dy));
-        if (h === 20) y = initial.y + initial.h - 20;
-      }
-      layer.x = clamp(x, 0, canvas.width - 20);
-      layer.y = clamp(y, 0, canvas.height - 20);
-      layer.w = clamp(w, 20, canvas.width - layer.x);
-      layer.h = clamp(h, 20, canvas.height - layer.y);
+      const dx = point.x - state.drag.startX;
+      const dy = point.y - state.drag.startY;
+      layer.x = snap(state.drag.initial.x + dx);
+      layer.y = snap(state.drag.initial.y + dy);
+      constrainLayer(layer);
+    } else if (state.drag.type === 'resize-text') {
+      resizeTextLayer(layer, point);
+    } else if (state.drag.type === 'scale-image') {
+      const distance = Math.max(1, Math.hypot(point.x - state.drag.center.x, point.y - state.drag.center.y));
+      let factor = distance / state.drag.startDistance;
+      factor = clamp(factor, 0.05, 20);
+      const initial = state.drag.initial;
+      const newW = Math.max(20, initial.w * factor);
+      const newH = Math.max(20, initial.h * factor);
+      layer.w = newW;
+      layer.h = newH;
+      layer.x = state.drag.center.x - newW / 2;
+      layer.y = state.drag.center.y - newH / 2;
+      constrainLayer(layer);
+    } else if (state.drag.type === 'rotate-image') {
+      const angle = Math.atan2(point.y - state.drag.center.y, point.x - state.drag.center.x);
+      let rotation = state.drag.initialRotation + radToDeg(angle - state.drag.startAngle);
+      if (event.shiftKey) rotation = Math.round(rotation / 15) * 15;
+      layer.rotation = normalizeAngle(rotation);
     }
+
     updateInspectorFields();
     updateCoordinateRow(layer);
     updateSelectionStatus();
     render();
   }
 
+  function resizeTextLayer(layer, point) {
+    const drag = state.drag;
+    const dx = point.x - drag.startX;
+    const dy = point.y - drag.startY;
+    const initial = drag.initial;
+    let x = initial.x;
+    let y = initial.y;
+    let w = initial.w;
+    let h = initial.h;
+    const handle = drag.handle;
+
+    if (handle.includes('e')) w = Math.max(20, snap(initial.w + dx));
+    if (handle.includes('s')) h = Math.max(20, snap(initial.h + dy));
+    if (handle.includes('w')) {
+      x = snap(initial.x + dx);
+      w = Math.max(20, snap(initial.w - dx));
+      if (w === 20) x = initial.x + initial.w - 20;
+    }
+    if (handle.includes('n')) {
+      y = snap(initial.y + dy);
+      h = Math.max(20, snap(initial.h - dy));
+      if (h === 20) y = initial.y + initial.h - 20;
+    }
+    layer.x = x;
+    layer.y = y;
+    layer.w = w;
+    layer.h = h;
+    constrainLayer(layer);
+  }
+
   function onPointerUp(event) {
     if (!state.drag) return;
+    const type = state.drag.type;
     state.drag = null;
     try { canvas.releasePointerCapture(event.pointerId); } catch (_) {}
     renderLayerList();
     renderCoordinateEditor();
-    pushHistory('移动或缩放图层');
+    pushHistory(type === 'rotate-image' ? '旋转图片' : type === 'scale-image' ? '缩放图片' : '移动或缩放元素');
   }
 
   function selectLayer(id) {
@@ -910,11 +1178,10 @@
         renderCoordinateEditor();
         updateInspector();
         render();
-        pushHistory('切换图层锁定');
+        pushHistory('切换锁定');
       });
       list.appendChild(item);
     }
-    $('#metadataLayerCount').textContent = state.hasTemplate ? String(state.layers.length) : '—';
   }
 
   function updateLayerListText(id) {
@@ -935,7 +1202,8 @@
         ${coordinateInput(layer, 'x')}
         ${coordinateInput(layer, 'y')}
         ${coordinateInput(layer, 'w')}
-        ${coordinateInput(layer, 'h')}`;
+        ${coordinateInput(layer, 'h')}
+        ${coordinateInput(layer, 'rotation')}`;
       $('.coord-layer-name', row).addEventListener('click', () => selectLayer(layer.id));
       $$('[data-coordinate]', row).forEach(input => {
         input.addEventListener('input', event => {
@@ -943,15 +1211,31 @@
           const key = event.target.dataset.coordinate;
           let value = Number(event.target.value);
           if (!Number.isFinite(value)) return;
-          value = snap(value);
-          if (key === 'w' || key === 'h') value = Math.max(20, value);
-          layer[key] = value;
+          if (key === 'rotation') {
+            if (layer.role !== 'image') return;
+            layer.rotation = normalizeAngle(value);
+          } else if (key === 'w' || key === 'h') {
+            value = Math.max(20, snap(value));
+            if (layer.role === 'image') {
+              const ratio = layer.aspectRatio || (layer.w / layer.h) || 1;
+              if (key === 'w') {
+                layer.w = value;
+                layer.h = Math.max(20, value / ratio);
+              } else {
+                layer.h = value;
+                layer.w = Math.max(20, value * ratio);
+              }
+            } else {
+              layer[key] = value;
+            }
+          } else {
+            layer[key] = snap(value);
+          }
           constrainLayer(layer);
           updateCoordinateRow(layer);
           if (layer.id === state.selectedLayerId) updateInspectorFields();
           updateSelectionStatus();
           render();
-          saveLocalProject();
         });
         input.addEventListener('change', () => pushHistory('直接编辑坐标'));
       });
@@ -960,46 +1244,48 @@
   }
 
   function coordinateInput(layer, key) {
-    return `<input type="number" step="1" data-coordinate="${key}" value="${Math.round(layer[key])}" ${layer.locked ? 'disabled' : ''} aria-label="${escapeHtml(layer.name)} ${key.toUpperCase()}">`;
+    const isRotation = key === 'rotation';
+    const disabled = layer.locked || (isRotation && layer.role !== 'image');
+    const value = isRotation ? Math.round(layer.rotation || 0) : Math.round(layer[key]);
+    return `<input type="number" step="1" data-coordinate="${key}" value="${value}" ${disabled ? 'disabled' : ''} aria-label="${escapeHtml(layer.name)} ${key}">`;
   }
 
   function updateCoordinateRow(layer) {
     const row = $(`.coordinate-row[data-coord-layer-id="${cssEscape(layer.id)}"]`);
     if (!row) return;
-    ['x', 'y', 'w', 'h'].forEach(key => {
+    ['x', 'y', 'w', 'h', 'rotation'].forEach(key => {
       const input = $(`[data-coordinate="${key}"]`, row);
-      if (input && document.activeElement !== input) input.value = Math.round(layer[key]);
+      if (!input || document.activeElement === input) return;
+      input.value = Math.round(key === 'rotation' ? (layer.rotation || 0) : layer[key]);
     });
   }
 
   function constrainLayer(layer) {
-    layer.w = clamp(Number(layer.w) || 20, 20, canvas.width);
-    layer.h = clamp(Number(layer.h) || 20, 20, canvas.height);
-    layer.x = clamp(Number(layer.x) || 0, 0, canvas.width - layer.w);
-    layer.y = clamp(Number(layer.y) || 0, 0, canvas.height - layer.h);
+    layer.w = clamp(Number(layer.w) || 20, 20, Math.max(20, canvas.width));
+    layer.h = clamp(Number(layer.h) || 20, 20, Math.max(20, canvas.height));
+    layer.x = clamp(Number(layer.x) || 0, 0, Math.max(0, canvas.width - layer.w));
+    layer.y = clamp(Number(layer.y) || 0, 0, Math.max(0, canvas.height - layer.h));
   }
 
   function getAlignmentTargets() {
     const scope = $('#alignScope').value;
     let targets = state.layers.filter(layer => !layer.locked && layer.visible);
-
     if (scope === 'schedule-top-morning') targets = targets.filter(layer => layer.role === 'schedule' && TOP_ROW_DAYS.includes(layer.dayKey) && layer.slotKey === 'morning');
     if (scope === 'schedule-top-evening') targets = targets.filter(layer => layer.role === 'schedule' && TOP_ROW_DAYS.includes(layer.dayKey) && layer.slotKey === 'evening');
     if (scope === 'schedule-bottom-morning') targets = targets.filter(layer => layer.role === 'schedule' && BOTTOM_ROW_DAYS.includes(layer.dayKey) && layer.slotKey === 'morning');
     if (scope === 'schedule-bottom-evening') targets = targets.filter(layer => layer.role === 'schedule' && BOTTOM_ROW_DAYS.includes(layer.dayKey) && layer.slotKey === 'evening');
     if (scope === 'schedule-all') targets = targets.filter(layer => layer.role === 'schedule');
-
     return targets;
   }
 
   function autoAlign(action) {
     const layers = getAlignmentTargets();
     if (layers.length < 2) {
-      toast('当前范围至少需要两个已解锁的文字框', true);
+      toast('当前范围至少需要两个已解锁元素', true);
       return;
     }
     if ((action === 'distribute-x' || action === 'distribute-y') && layers.length < 3) {
-      toast('分散排列至少需要三个已解锁的文字框', true);
+      toast('分散排列至少需要三个已解锁元素', true);
       return;
     }
 
@@ -1026,7 +1312,7 @@
     renderCoordinateEditor();
     updateInspector();
     render();
-    pushHistory('自动对齐图层');
+    pushHistory('自动对齐');
     toast('自动对齐已完成');
   }
 
@@ -1053,7 +1339,7 @@
     const available = state.hasTemplate && state.mode === 'layout' && layer;
     $('#emptyInspector').classList.toggle('hidden', Boolean(available));
     $('#inspectorForm').classList.toggle('hidden', !available);
-    $('#inspectorHint').textContent = available ? layer.name : (state.hasTemplate ? '先选择一个文字框' : '加载模板后选择文字框');
+    $('#inspectorHint').textContent = available ? layer.name : (state.hasTemplate ? '先选择一个元素' : '加载模板后选择元素');
     if (available) updateInspectorFields();
     updateSelectionStatus();
   }
@@ -1061,35 +1347,51 @@
   function updateInspectorFields() {
     const layer = selectedLayer();
     if (!layer) return;
-    const scheduleLayer = layer.role === 'schedule';
-    if ($('#propTextLabel').firstChild) $('#propTextLabel').firstChild.textContent = scheduleLayer ? '内容\n              ' : '文字\n              ';
-    $('#propText').value = scheduleLayer ? scheduleEntry(layer.dayKey, layer.slotKey).content : (layer.text || '');
-    $('#scheduleInspectorFields').classList.toggle('hidden', !scheduleLayer);
-    if (scheduleLayer) {
-      const entry = scheduleEntry(layer.dayKey, layer.slotKey);
-      $('#scheduleInspectorTitle').textContent = `${DAYS.find(day => day.key === layer.dayKey)?.name || ''} · ${SLOTS.find(slot => slot.key === layer.slotKey)?.name || ''}`;
-      $('#propTime').value = entry.time;
-      $('#propShowTime').checked = Boolean(entry.showTime);
+    const isImage = layer.role === 'image';
+    const isSchedule = layer.role === 'schedule';
+
+    $('#textInspectorFields').classList.toggle('hidden', isImage);
+    $('#typographyFields').classList.toggle('hidden', isImage);
+    $('#imageInspectorFields').classList.toggle('hidden', !isImage);
+    $('#propRotationLabel').classList.toggle('hidden', !isImage);
+
+    if (isImage) {
+      $('#imageInspectorName').textContent = layer.name;
+      $('#propRotation').value = Math.round(layer.rotation || 0);
+    } else {
+      if ($('#propTextLabel').firstChild) $('#propTextLabel').firstChild.textContent = isSchedule ? '内容\n                ' : '文字\n                ';
+      $('#propText').value = isSchedule ? scheduleEntry(layer.dayKey, layer.slotKey).content : (layer.text || '');
+      $('#scheduleInspectorFields').classList.toggle('hidden', !isSchedule);
+      if (isSchedule) {
+        const entry = scheduleEntry(layer.dayKey, layer.slotKey);
+        $('#scheduleInspectorTitle').textContent = `${DAYS.find(day => day.key === layer.dayKey)?.name || ''} · ${SLOTS.find(slot => slot.key === layer.slotKey)?.name || ''}`;
+        $('#propTime').value = entry.time;
+        $('#propShowTime').checked = Boolean(entry.showTime);
+      }
+      $('#propFontSize').value = Math.round(layer.fontSize);
+      $('#propColor').value = layer.color;
+      $('#propFontFamily').value = layer.fontFamily;
+      $('#propFontWeight').value = layer.fontWeight;
+      $('#propAlign').value = layer.align;
     }
+
     $('#propX').value = Math.round(layer.x);
     $('#propY').value = Math.round(layer.y);
     $('#propW').value = Math.round(layer.w);
     $('#propH').value = Math.round(layer.h);
-    $('#propFontSize').value = layer.fontSize;
-    $('#propColor').value = layer.color;
-    $('#propFontFamily').value = layer.fontFamily;
-    $('#propFontWeight').value = layer.fontWeight;
-    $('#propAlign').value = layer.align;
-    $('#propLocked').checked = layer.locked;
-    $('#duplicateLayerBtn').disabled = scheduleLayer;
-    $('#deleteLayerBtn').disabled = scheduleLayer;
+    $('#propLocked').checked = Boolean(layer.locked);
+    $('#duplicateLayerBtn').disabled = isSchedule;
+    $('#deleteLayerBtn').disabled = isSchedule;
   }
 
   function updateSelectionStatus() {
     const layer = selectedLayer();
-    $('#selectionStatus').textContent = layer
-      ? `${layer.name} · x ${Math.round(layer.x)} / y ${Math.round(layer.y)} / ${Math.round(layer.w)} × ${Math.round(layer.h)}`
-      : '未选择文字框';
+    if (!layer) {
+      $('#selectionStatus').textContent = state.hasTemplate ? '未选择元素' : '请先加载图片模板';
+      return;
+    }
+    const angle = layer.role === 'image' ? ` / ${Math.round(layer.rotation || 0)}°` : '';
+    $('#selectionStatus').textContent = `${layer.name} · x ${Math.round(layer.x)} / y ${Math.round(layer.y)} / ${Math.round(layer.w)} × ${Math.round(layer.h)}${angle}`;
   }
 
   function duplicateSelectedLayer() {
@@ -1097,18 +1399,19 @@
     if (!layer || layer.role === 'schedule') return;
     const copy = {
       ...deepClone(layer),
-      id: `custom-${Date.now()}`,
+      id: uniqueId(layer.role === 'image' ? 'image' : 'text'),
       name: `${layer.name} 副本`,
       x: layer.x + 16,
       y: layer.y + 16,
       locked: false
     };
+    constrainLayer(copy);
     state.layers.push(copy);
     selectLayer(copy.id);
     renderLayerList();
     renderCoordinateEditor();
     render();
-    pushHistory('复制图层');
+    pushHistory('复制元素');
   }
 
   function deleteSelectedLayer() {
@@ -1120,7 +1423,322 @@
     renderCoordinateEditor();
     updateInspector();
     render();
-    pushHistory('删除图层');
+    pushHistory('删除元素');
+  }
+
+  async function loadTemplateFile(file, options = {}) {
+    if (!isImageFile(file)) {
+      toast('请选择图片文件', true);
+      return;
+    }
+    try {
+      const savedTemplate = await readTemplateData(file);
+      if (savedTemplate) {
+        const dataUrl = await fileToDataUrl(file);
+        await restoreTemplateData(savedTemplate, dataUrl, file.name);
+        toast('保存的模板已加载');
+        return;
+      }
+
+      const dataUrl = await fileToDataUrl(file);
+      const wasReady = state.hasTemplate;
+      await setTemplateFromDataUrl(dataUrl, { name: file.name, scaleLayers: true });
+      state.selectedLayerId = null;
+      renderLayerList();
+      renderCoordinateEditor();
+      updateInspector();
+      setMode('generate');
+      fitCanvas();
+      render();
+      if (!wasReady) resetHistory('加载图片模板');
+      else pushHistory('更换图片模板');
+      toast(wasReady ? '图片模板已更换' : '图片模板已加载');
+    } catch (error) {
+      toast(`模板加载失败：${error.message}`, true);
+    }
+  }
+
+  async function setTemplateFromDataUrl(dataUrl, options = {}) {
+    const image = await loadImage(dataUrl);
+    const previousWidth = state.hasTemplate ? canvas.width : DESIGN_BASE_WIDTH;
+    const previousHeight = state.hasTemplate ? canvas.height : DESIGN_BASE_HEIGHT;
+    state.templateImage = image;
+    state.templateDataUrl = dataUrl;
+    state.templateName = options.name || '图片模板';
+    resizeCanvasToImage(image);
+    if (options.scaleLayers) scaleLayers(previousWidth, previousHeight, canvas.width, canvas.height);
+    setTemplateReady(true);
+  }
+
+  function scaleLayers(fromWidth, fromHeight, toWidth, toHeight) {
+    if (!fromWidth || !fromHeight || !toWidth || !toHeight) return;
+    const scaleX = toWidth / fromWidth;
+    const scaleY = toHeight / fromHeight;
+    const fontScale = Math.sqrt(scaleX * scaleY);
+    for (const layer of state.layers) {
+      layer.x *= scaleX;
+      layer.y *= scaleY;
+      if (layer.role === 'image') {
+        layer.w *= fontScale;
+        layer.h *= fontScale;
+      } else {
+        layer.w *= scaleX;
+        layer.h *= scaleY;
+        layer.fontSize = Math.max(8, layer.fontSize * fontScale);
+      }
+      constrainLayer(layer);
+    }
+  }
+
+  function setTemplateReady(ready) {
+    state.hasTemplate = Boolean(ready);
+    document.body.classList.toggle('no-template', !state.hasTemplate);
+    $('#canvasEmptyState').classList.toggle('hidden', state.hasTemplate);
+    $('#canvasWrap').classList.toggle('hidden', !state.hasTemplate);
+    $$('[data-requires-template]').forEach(element => { element.disabled = !state.hasTemplate; });
+
+    for (const panel of [$('[data-panel="generate"]'), $('[data-panel="layout"]')].filter(Boolean)) {
+      $$('input, textarea, select, button', panel).forEach(element => { element.disabled = !state.hasTemplate; });
+    }
+    $$('[data-template-empty-note]').forEach(note => note.classList.toggle('hidden', state.hasTemplate));
+
+    $('#canvasStatus').textContent = state.hasTemplate ? `${canvas.width} × ${canvas.height} px` : '尚未加载模板';
+    $('#templateStatusTitle').textContent = state.hasTemplate ? (state.templateName || '已加载图片') : '尚未加载图片';
+    $('#templateStatusText').textContent = state.hasTemplate
+      ? `${canvas.width} × ${canvas.height} px · 拖入图片可添加到画布`
+      : '加载后会自动建立 7 天 × 2 个时段的文字框';
+    updateHistoryButtons();
+    updateInspector();
+  }
+
+  function resizeCanvasToImage(image) {
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    $('#canvasStatus').textContent = `${canvas.width} × ${canvas.height} px`;
+  }
+
+  function loadImage(url) {
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.decoding = 'async';
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error('无法读取图片'));
+      image.src = url;
+    });
+  }
+
+  async function preloadImageLayers(layers) {
+    const sources = [...new Set(layers.filter(layer => layer.role === 'image').map(layer => layer.src))];
+    const newCache = new Map();
+    await Promise.all(sources.map(async source => {
+      const image = await loadImage(source);
+      newCache.set(source, image);
+    }));
+    state.imageCache = newCache;
+  }
+
+  function buildTemplateData() {
+    if (!state.hasTemplate) throw new Error('请先加载图片模板');
+    return {
+      canvas: { width: canvas.width, height: canvas.height },
+      templateName: state.templateName || '图片模板',
+      settings: {
+        textTemplate: state.textTemplate,
+        showGuides: state.showGuides,
+        showTextBoxGuides: state.showTextBoxGuides,
+        snapToGrid: state.snapToGrid
+      },
+      schedule: deepClone(state.schedule),
+      layers: deepClone(state.layers)
+    };
+  }
+
+  async function saveTemplatePng() {
+    try {
+      const output = composeTemplateCanvas();
+      const pngBlob = await canvasToBlob(output, 'image/png');
+      const templateBlob = await embedTemplateData(pngBlob, buildTemplateData());
+      downloadBlob(templateBlob, `lazy-pig-weekly-template-${dateStamp()}.png`);
+      toast('模板已保存，重新加载后会恢复当前内容');
+    } catch (error) {
+      toast(`保存失败：${error.message}`, true);
+    }
+  }
+
+  async function restoreTemplateData(raw, templateDataUrl, fallbackName = '保存的模板') {
+    const templateImage = await loadImage(templateDataUrl);
+    const project = normalizeTemplateData(raw, templateImage.naturalWidth, templateImage.naturalHeight);
+    const oldCache = state.imageCache;
+    try {
+      await preloadImageLayers(project.layers);
+    } catch (error) {
+      state.imageCache = oldCache;
+      throw new Error(`模板中的图片无法读取：${error.message}`);
+    }
+
+    state.templateImage = templateImage;
+    state.templateDataUrl = templateDataUrl;
+    state.templateName = project.templateName || fallbackName;
+    resizeCanvasToImage(templateImage);
+    state.schedule = project.schedule;
+    state.layers = project.layers;
+    state.textTemplate = project.settings.textTemplate;
+    state.showGuides = project.settings.showGuides;
+    state.showTextBoxGuides = project.settings.showTextBoxGuides;
+    state.snapToGrid = project.settings.snapToGrid;
+    state.selectedLayerId = null;
+
+    $('#textTemplate').value = state.textTemplate;
+    $('#showGuides').checked = state.showGuides;
+    $('#showTextBoxGuides').checked = state.showTextBoxGuides;
+    $('#snapToGrid').checked = state.snapToGrid;
+
+    setTemplateReady(true);
+    buildScheduleForm();
+    renderLayerList();
+    renderCoordinateEditor();
+    setMode('generate');
+    fitCanvas();
+    render();
+    resetHistory('加载保存的模板');
+  }
+
+  function normalizeTemplateData(raw, width, height) {
+    if (!raw || typeof raw !== 'object') throw new Error('图片中的编辑内容无法读取');
+    if (!Array.isArray(raw.layers)) throw new Error('图片中的画布元素不完整');
+
+    const project = {
+      templateName: String(raw.templateName || '图片模板'),
+      settings: {
+        textTemplate: String(raw.settings?.textTemplate || '{内容}\n{时间}'),
+        showGuides: raw.settings?.showGuides !== false,
+        showTextBoxGuides: raw.settings?.showTextBoxGuides !== false,
+        snapToGrid: raw.settings?.snapToGrid !== false
+      },
+      schedule: normalizeCurrentSchedule(raw.schedule),
+      layers: raw.layers.map(normalizeCurrentLayer).filter(Boolean)
+    };
+
+    ensureCurrentScheduleLayers(project.layers, width || DESIGN_BASE_WIDTH, height || DESIGN_BASE_HEIGHT);
+    orderLayers(project.layers);
+    return project;
+  }
+
+  function normalizeCurrentSchedule(rawSchedule) {
+    const schedule = createDefaultSchedule();
+    for (const day of DAYS) {
+      for (const slot of SLOTS) {
+        const source = rawSchedule?.[day.key]?.[slot.key];
+        if (!source || typeof source !== 'object') continue;
+        schedule[day.key][slot.key] = createEmptySlotEntry({
+          content: String(source.content ?? ''),
+          time: String(source.time ?? ''),
+          showTime: Boolean(source.showTime)
+        });
+      }
+    }
+    return schedule;
+  }
+
+  function normalizeCurrentLayer(layer) {
+    if (!layer || typeof layer.id !== 'string') return null;
+    const role = layer.role;
+    if (!['schedule', 'custom', 'image'].includes(role)) return null;
+    const normalized = {
+      ...layer,
+      id: String(layer.id),
+      name: String(layer.name || layer.id),
+      role,
+      x: Number(layer.x) || 0,
+      y: Number(layer.y) || 0,
+      w: Math.max(20, Number(layer.w) || 20),
+      h: Math.max(20, Number(layer.h) || 20),
+      rotation: role === 'image' ? normalizeAngle(Number(layer.rotation) || 0) : 0,
+      locked: Boolean(layer.locked),
+      visible: layer.visible !== false
+    };
+
+    if (role === 'image') {
+      if (typeof layer.src !== 'string' || !layer.src.startsWith('data:image/')) return null;
+      normalized.src = layer.src;
+      normalized.aspectRatio = Number(layer.aspectRatio) || normalized.w / normalized.h || 1;
+      return normalized;
+    }
+
+    normalized.fontSize = Number(layer.fontSize) || DEFAULT_FONT_SIZE;
+    normalized.timeScale = Number(layer.timeScale) || 0.9;
+    normalized.fontFamily = String(layer.fontFamily || DEFAULT_FONT_FAMILY);
+    normalized.fontWeight = String(layer.fontWeight || DEFAULT_FONT_WEIGHT);
+    normalized.color = String(layer.color || DEFAULT_TEXT_COLOR);
+    normalized.align = ['left', 'center', 'right'].includes(layer.align) ? layer.align : 'center';
+
+    if (role === 'schedule') {
+      if (!DAYS.some(day => day.key === layer.dayKey) || !SLOTS.some(slot => slot.key === layer.slotKey)) return null;
+      normalized.dayKey = layer.dayKey;
+      normalized.slotKey = layer.slotKey;
+    } else {
+      normalized.text = String(layer.text ?? '');
+    }
+    return normalized;
+  }
+
+  function ensureCurrentScheduleLayers(layers, width, height) {
+    for (const day of DAYS) {
+      for (const slot of SLOTS) {
+        if (!layers.some(layer => layer.role === 'schedule' && layer.dayKey === day.key && layer.slotKey === slot.key)) {
+          layers.unshift(createScheduleLayer(day.key, slot.key, {}, width, height));
+        }
+      }
+    }
+  }
+
+  function orderLayers(layers) {
+    const scheduleLayers = [];
+    for (const day of DAYS) {
+      for (const slot of SLOTS) {
+        const layer = layers.find(item => item.role === 'schedule' && item.dayKey === day.key && item.slotKey === slot.key);
+        if (layer) scheduleLayers.push(layer);
+      }
+    }
+    const others = layers.filter(layer => layer.role !== 'schedule');
+    layers.splice(0, layers.length, ...scheduleLayers, ...others);
+  }
+
+  function composeTemplateCanvas() {
+    if (!state.hasTemplate) throw new Error('请先加载图片模板');
+    const output = document.createElement('canvas');
+    output.width = canvas.width;
+    output.height = canvas.height;
+    output.getContext('2d', { alpha: true }).drawImage(state.templateImage, 0, 0, output.width, output.height);
+    return output;
+  }
+
+  function composeCanvas() {
+    const output = composeTemplateCanvas();
+    const outputCtx = output.getContext('2d', { alpha: true });
+    for (const layer of state.layers) if (layer.visible) drawLayer(outputCtx, layer);
+    return output;
+  }
+
+  async function exportJson() {
+    try {
+      const json = JSON.stringify(buildTemplateData(), null, 2);
+      downloadBlob(new Blob([json], { type: 'application/json;charset=utf-8' }), `lazy-pig-weekly-${dateStamp()}.json`);
+      toast('编辑数据已导出');
+    } catch (error) {
+      toast(`导出失败：${error.message}`, true);
+    }
+  }
+
+  async function exportPng() {
+    try {
+      const output = composeCanvas();
+      const blob = await canvasToBlob(output, 'image/png');
+      downloadBlob(blob, `lazy-pig-weekly-${dateStamp()}.png`);
+      toast('PNG 已导出');
+    } catch (error) {
+      toast(`导出失败：${error.message}`, true);
+    }
   }
 
   function fitCanvas() {
@@ -1143,509 +1761,97 @@
     $('#zoomLabel').textContent = Math.abs(state.zoom - state.fitZoom) < 0.01 ? '适应' : `${Math.round(state.zoom * 100)}%`;
   }
 
-  async function exportPng() {
-    try {
-      const outputCanvas = composeCanvas(true);
-      const blob = await canvasToBlob(outputCanvas, 'image/png');
-      downloadBlob(blob, `lazy-pig-weekly-${dateStamp()}.png`);
-      toast('成品 PNG 已导出');
-    } catch (error) {
-      toast(`导出失败：${error.message}`, true);
-    }
-  }
-
-  async function exportTemplatePng() {
-    try {
-      const outputCanvas = composeCanvas(true);
-      const blob = await canvasToBlob(outputCanvas, 'image/png');
-      const metadata = buildMetadata({ includeSource: true });
-      const output = await embedITXtChunk(blob, 'spa-layout', JSON.stringify(metadata));
-      downloadBlob(output, `lazy-pig-weekly-editable-${dateStamp()}.png`);
-      toast('可编辑模板已导出，当前文字和设置已一起保存');
-    } catch (error) {
-      toast(`模板导出失败：${error.message}`, true);
-    }
-  }
-
-  function buildMetadata(options = {}) {
-    const schedule = deepClone(state.schedule);
-    const metadata = {
-      format: 'spa-layout',
-      version: 3,
-      createdAt: new Date().toISOString(),
-      canvas: { width: canvas.width, height: canvas.height },
-      template: { id: state.templateId || 'custom', name: state.templateName || '' },
-      settings: {
-        textTemplate: state.textTemplate,
-        showGuides: state.showGuides,
-        showTextBoxGuides: state.showTextBoxGuides,
-        snapToGrid: state.snapToGrid
-      },
-      schedule,
-      layers: deepClone(state.layers)
-    };
-    if (options.includeSource && state.templateDataUrl) {
-      metadata.template.sourceDataUrl = state.templateDataUrl;
-    }
-    return metadata;
-  }
-
-  async function importPng(file) {
-    if (file.type && file.type !== 'image/png') {
-      toast('请选择 PNG 文件', true);
-      return;
-    }
-    try {
-      const buffer = await file.arrayBuffer();
-      const text = extractITXtChunk(buffer, 'spa-layout');
-      if (!text) {
-        $('#metadataStatus').textContent = '这个文件不能继续编辑';
-        toast('这是普通成品图，不能恢复编辑内容', true);
-        return;
-      }
-      const rawMetadata = JSON.parse(text);
-      const metadata = normalizeMetadata(rawMetadata);
-      state.layers = metadata.layers;
-      state.schedule = metadata.schedule;
-      state.textTemplate = metadata.settings.textTemplate;
-      applyEditorSettings(metadata.settings);
-      $('#textTemplate').value = state.textTemplate;
-      $('#metadataStatus').textContent = '已导入，可以继续编辑';
-
-      if (metadata.template?.sourceDataUrl) {
-        await setTemplateFromDataUrl(metadata.template.sourceDataUrl, 'custom', { scaleLayers: false, name: metadata.template.name || file.name });
-      } else {
-        const dataUrl = await fileToDataUrl(file);
-        await setTemplateFromDataUrl(dataUrl, 'custom', { scaleLayers: false, name: metadata.template?.name || file.name });
-      }
-
-      buildScheduleForm();
-      renderLayerList();
-      renderCoordinateEditor();
-      state.selectedLayerId = null;
-      updateInspector();
-      setMode('generate');
-      fitCanvas();
-      render();
-      pushHistory('导入模板 PNG');
-      toast(`已恢复 ${state.layers.length} 个文字框`);
-    } catch (error) {
-      console.error(error);
-      $('#metadataStatus').textContent = '导入失败';
-      toast(`导入失败：${error.message}`, true);
-    }
-  }
-
-  function applyEditorSettings(settings = {}) {
-    state.showGuides = settings.showGuides !== false;
-    state.showTextBoxGuides = settings.showTextBoxGuides !== false;
-    state.snapToGrid = settings.snapToGrid !== false;
-    const showGuidesInput = $('#showGuides');
-    const showTextBoxGuidesInput = $('#showTextBoxGuides');
-    const snapToGridInput = $('#snapToGrid');
-    if (showGuidesInput) showGuidesInput.checked = state.showGuides;
-    if (showTextBoxGuidesInput) showTextBoxGuidesInput.checked = state.showTextBoxGuides;
-    if (snapToGridInput) snapToGridInput.checked = state.snapToGrid;
-  }
-
-  function normalizeMetadata(raw) {
-    if (!raw || raw.format !== 'spa-layout' || !Array.isArray(raw.layers)) {
-      throw new Error('这个文件无法识别');
-    }
-    const version = Number(raw.version) || 1;
-    if (version >= 3) return normalizeV3Metadata(raw);
-    if (version === 2) return migrateV2Metadata(raw);
-    return migrateV1Metadata(raw);
-  }
-
-  function normalizeV3Metadata(raw) {
-    const metadata = deepClone(raw);
-    metadata.version = 3;
-    metadata.settings ||= {};
-    metadata.settings.textTemplate = String(metadata.settings.textTemplate || '{内容}\n{时间}');
-    metadata.settings.showGuides = metadata.settings.showGuides !== false;
-    metadata.settings.showTextBoxGuides = metadata.settings.showTextBoxGuides !== false;
-    metadata.settings.snapToGrid = metadata.settings.snapToGrid !== false;
-    metadata.schedule = normalizeScheduleStructure(metadata.schedule);
-    metadata.layers = metadata.layers.map(normalizeLayer).filter(Boolean);
-    ensureScheduleLayers(metadata.layers);
-    orderLayers(metadata.layers);
-    return metadata;
-  }
-
-  function normalizeScheduleStructure(rawSchedule) {
-    const base = createDefaultSchedule();
-    if (!rawSchedule || typeof rawSchedule !== 'object') return base;
-
-    for (const day of DAYS) {
-      const dayRaw = rawSchedule[day.key] || {};
-      for (const slot of SLOTS) {
-        const defaults = { time: '', showTime: false };
-        const source = dayRaw[slot.key] || {};
-        base[day.key][slot.key] = createEmptySlotEntry({
-          ...defaults,
-          content: String(source.content ?? ''),
-          time: String(source.time ?? defaults.time),
-          showTime: source.showTime !== false
-        });
-      }
-    }
-    return base;
-  }
-
-  function migrateV2Metadata(raw) {
-    const oldLayers = deepClone(raw.layers).map(normalizeLayer).filter(Boolean);
-    const migratedLayers = [];
-    const schedule = createDefaultSchedule();
-
-    for (const day of DAYS) {
-      const oldLayer = oldLayers.find(layer => layer.role === 'schedule' && layer.dayKey === day.key);
-      const oldEntry = raw.schedule?.[day.key] || {};
-      schedule[day.key].morning = createEmptySlotEntry({ content: String(oldEntry.content ?? ''), time: '11:00-13:00', showTime: false });
-      schedule[day.key].evening = createEmptySlotEntry({ content: String(oldEntry.time ?? ''), time: '19:00-22:00', showTime: false });
-      migratedLayers.push(...migrateCombinedLayerToSlotLayers(day.key, oldLayer));
-    }
-
-    migratedLayers.push(...oldLayers.filter(layer => layer.role !== 'schedule'));
-
-    return normalizeV3Metadata({
-      format: 'spa-layout',
-      version: 3,
-      createdAt: raw.createdAt,
-      canvas: raw.canvas,
-      template: raw.template || { id: 'weekly-blue' },
-      settings: { textTemplate: raw.settings?.textTemplate || '{内容}\n{时间}' },
-      schedule,
-      layers: migratedLayers
-    });
-  }
-
-  function migrateCombinedLayerToSlotLayers(dayKey, oldLayer) {
-    const baseMorning = getDefaultSlotRect(dayKey, 'morning');
-    const baseEvening = getDefaultSlotRect(dayKey, 'evening');
-    const style = oldLayer || {};
-
-    const topY = Number.isFinite(style.y) ? style.y + 8 : baseMorning.y;
-    const bottomY = Number.isFinite(style.y) ? style.y + Math.round((style.h || 150) * 0.63) : baseEvening.y;
-    const width = Number.isFinite(style.w) ? style.w : baseMorning.w;
-    const height = Math.max(28, Math.round((style.h || 140) * 0.26));
-
-    return [
-      createScheduleLayer(dayKey, 'morning', {
-        x: Number.isFinite(style.x) ? style.x : baseMorning.x,
-        y: topY,
-        w: width,
-        h: height,
-        fontSize: Number(style.fontSize) || DEFAULT_FONT_SIZE,
-        timeScale: Number(style.timeScale) || 0.9,
-        fontFamily: style.fontFamily || DEFAULT_FONT_FAMILY,
-        fontWeight: style.fontWeight || DEFAULT_FONT_WEIGHT,
-        color: style.color || DEFAULT_TEXT_COLOR,
-        align: style.align || 'center',
-        locked: style.locked !== false,
-        visible: style.visible !== false
-      }),
-      createScheduleLayer(dayKey, 'evening', {
-        x: Number.isFinite(style.x) ? style.x : baseEvening.x,
-        y: bottomY,
-        w: width,
-        h: height,
-        fontSize: Number(style.fontSize) || DEFAULT_FONT_SIZE,
-        timeScale: Number(style.timeScale) || 0.9,
-        fontFamily: style.fontFamily || DEFAULT_FONT_FAMILY,
-        fontWeight: style.fontWeight || DEFAULT_FONT_WEIGHT,
-        color: style.color || DEFAULT_TEXT_COLOR,
-        align: style.align || 'center',
-        locked: style.locked !== false,
-        visible: style.visible !== false
-      })
-    ];
-  }
-
-  function migrateV1Metadata(raw) {
-    const oldLayers = deepClone(raw.layers).map(normalizeLayer).filter(Boolean);
-    const schedule = createDefaultSchedule();
-    const layers = [];
-
-    for (const day of DAYS) {
-      const top = oldLayers.find(layer => layer.role === 'schedule' && layer.dayKey === day.key && (layer.slotKey === 'morning' || Number(layer.slot) === 0));
-      const bottom = oldLayers.find(layer => layer.role === 'schedule' && layer.dayKey === day.key && (layer.slotKey === 'evening' || Number(layer.slot) === 1));
-
-      schedule[day.key].morning = createEmptySlotEntry({ content: String(top?.text ?? ''), time: '11:00-13:00', showTime: false });
-      schedule[day.key].evening = createEmptySlotEntry({ content: String(bottom?.text ?? ''), time: '19:00-22:00', showTime: false });
-
-      layers.push(createScheduleLayer(day.key, 'morning', {
-        x: top?.x ?? getDefaultSlotRect(day.key, 'morning').x,
-        y: top?.y ?? getDefaultSlotRect(day.key, 'morning').y,
-        w: top?.w ?? getDefaultSlotRect(day.key, 'morning').w,
-        h: top?.h ?? getDefaultSlotRect(day.key, 'morning').h,
-        fontSize: top?.fontSize || DEFAULT_FONT_SIZE,
-        timeScale: top?.timeScale || 0.9,
-        fontFamily: top?.fontFamily || DEFAULT_FONT_FAMILY,
-        fontWeight: top?.fontWeight || DEFAULT_FONT_WEIGHT,
-        color: top?.color || DEFAULT_TEXT_COLOR,
-        align: top?.align || 'center',
-        locked: top?.locked !== false,
-        visible: top?.visible !== false
-      }));
-      layers.push(createScheduleLayer(day.key, 'evening', {
-        x: bottom?.x ?? getDefaultSlotRect(day.key, 'evening').x,
-        y: bottom?.y ?? getDefaultSlotRect(day.key, 'evening').y,
-        w: bottom?.w ?? getDefaultSlotRect(day.key, 'evening').w,
-        h: bottom?.h ?? getDefaultSlotRect(day.key, 'evening').h,
-        fontSize: bottom?.fontSize || DEFAULT_FONT_SIZE,
-        timeScale: bottom?.timeScale || 0.9,
-        fontFamily: bottom?.fontFamily || DEFAULT_FONT_FAMILY,
-        fontWeight: bottom?.fontWeight || DEFAULT_FONT_WEIGHT,
-        color: bottom?.color || DEFAULT_TEXT_COLOR,
-        align: bottom?.align || 'center',
-        locked: bottom?.locked !== false,
-        visible: bottom?.visible !== false
-      }));
-    }
-
-    layers.push(...oldLayers.filter(layer => layer.role !== 'schedule'));
-
-    return normalizeV3Metadata({
-      format: 'spa-layout',
-      version: 3,
-      createdAt: raw.createdAt,
-      canvas: raw.canvas,
-      template: raw.template || { id: 'weekly-blue' },
-      settings: { textTemplate: raw.settings?.textTemplate || '{内容}\n{时间}' },
-      schedule,
-      layers
-    });
-  }
-
-  function normalizeLayer(layer) {
-    if (!layer || typeof layer.id !== 'string') return null;
-    const normalized = { ...layer };
-    normalized.name = String(normalized.name || normalized.id);
-    normalized.role = normalized.role === 'schedule' ? 'schedule' : 'custom';
-    normalized.x = Number(normalized.x) || 0;
-    normalized.y = Number(normalized.y) || 0;
-    normalized.w = Number(normalized.w) || 160;
-    normalized.h = Number(normalized.h) || 50;
-    normalized.fontSize = Number(normalized.fontSize) || DEFAULT_FONT_SIZE;
-    normalized.timeScale = Number(normalized.timeScale) || 0.9;
-    normalized.fontFamily ||= DEFAULT_FONT_FAMILY;
-    normalized.fontWeight ||= DEFAULT_FONT_WEIGHT;
-    normalized.color ||= DEFAULT_TEXT_COLOR;
-    normalized.align ||= 'center';
-    normalized.visible = normalized.visible !== false;
-    normalized.locked = Boolean(normalized.locked);
-    if (normalized.role === 'schedule') {
-      normalized.dayKey = String(normalized.dayKey || 'mon');
-      normalized.slotKey = normalized.slotKey === 'evening' || Number(normalized.slot) === 1 ? 'evening' : 'morning';
-    }
-    if (normalized.role === 'custom') normalized.text = String(normalized.text ?? '');
-    return normalized;
-  }
-
-  function ensureScheduleLayers(layers) {
-    for (const day of DAYS) {
-      for (const slot of SLOTS) {
-        if (!layers.some(layer => layer.role === 'schedule' && layer.dayKey === day.key && layer.slotKey === slot.key)) {
-          layers.unshift(createScheduleLayer(day.key, slot.key));
-        }
-      }
-    }
-  }
-
-  function orderLayers(layers) {
-    const customLayers = layers.filter(layer => layer.role !== 'schedule');
-    const scheduleLayers = [];
-    for (const day of DAYS) {
-      for (const slot of SLOTS) {
-        const layer = layers.find(item => item.role === 'schedule' && item.dayKey === day.key && item.slotKey === slot.key);
-        if (layer) scheduleLayers.push(layer);
-      }
-    }
-    layers.splice(0, layers.length, ...scheduleLayers, ...customLayers);
-  }
-
-  async function loadCustomTemplate(file) {
-    try {
-      const dataUrl = await fileToDataUrl(file);
-      await setTemplateFromDataUrl(dataUrl, 'custom', { scaleLayers: true, name: file.name });
-      state.selectedLayerId = null;
-      setMode('generate');
-      fitCanvas();
-      render();
-      pushHistory('载入图片模板');
-      toast('图片模板已载入');
-    } catch (error) {
-      toast(`模板载入失败：${error.message}`, true);
-    }
-  }
-
-  function scaleLayers(fromWidth, fromHeight, toWidth, toHeight) {
-    if (!fromWidth || !fromHeight || !toWidth || !toHeight) return;
-    const scaleX = toWidth / fromWidth;
-    const scaleY = toHeight / fromHeight;
-    const fontScale = Math.sqrt(scaleX * scaleY);
-    for (const layer of state.layers) {
-      layer.x *= scaleX;
-      layer.y *= scaleY;
-      layer.w *= scaleX;
-      layer.h *= scaleY;
-      layer.fontSize = Math.max(8, layer.fontSize * fontScale);
-    }
-  }
-
-  function setTemplateReady(ready) {
-    state.hasTemplate = Boolean(ready);
-    document.body.classList.toggle('no-template', !state.hasTemplate);
-    $('#canvasEmptyState').classList.toggle('hidden', state.hasTemplate);
-    $('#canvasWrap').classList.toggle('hidden', !state.hasTemplate);
-    $$('[data-requires-template]').forEach(element => { element.disabled = !state.hasTemplate; });
-
-    const panels = [
-      $('[data-panel="generate"]'),
-      $('[data-panel="layout"]')
-    ].filter(Boolean);
-    for (const panel of panels) {
-      $$('input, textarea, select, button', panel).forEach(element => { element.disabled = !state.hasTemplate; });
-    }
-    $$('[data-template-empty-note]').forEach(note => note.classList.toggle('hidden', state.hasTemplate));
-
-    $('#metadataLayerCount').textContent = state.hasTemplate ? String(state.layers.length) : '—';
-    $('#canvasStatus').textContent = state.hasTemplate ? `${canvas.width} × ${canvas.height} px` : '尚未加载模板';
-    $('#selectionStatus').textContent = state.hasTemplate ? '未选择文字框' : '请先加载图片模板';
-    $('#templateStatusTitle').textContent = state.hasTemplate ? (state.templateName || '已加载图片') : '尚未加载图片';
-    $('#templateStatusText').textContent = state.hasTemplate
-      ? `${canvas.width} × ${canvas.height} px · 可随时更换图片`
-      : '加载后会自动建立 7 天 × 2 个时段的文字框';
-    updateHistoryButtons();
-    updateInspector();
-  }
-
-  function setTemplateFromUrl(url, id = 'custom', options = {}) {
-    return loadImage(url).then(image => {
-      const previousWidth = state.hasTemplate ? canvas.width : DESIGN_BASE_WIDTH;
-      const previousHeight = state.hasTemplate ? canvas.height : DESIGN_BASE_HEIGHT;
-      state.templateImage = image;
-      state.templateId = id;
-      state.templateName = options.name || state.templateName || '图片模板';
-      resizeCanvasToImage(image);
-      if (options.scaleLayers !== false) scaleLayers(previousWidth, previousHeight, canvas.width, canvas.height);
-      setTemplateReady(true);
-    });
-  }
-
-  function setTemplateFromDataUrl(dataUrl, id = 'custom', options = {}) {
-    return setTemplateFromUrl(dataUrl, id, options).then(() => { state.templateDataUrl = dataUrl; });
-  }
-
-  async function copyMetadata() {
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(buildMetadata({ includeSource: true }), null, 2));
-      toast('当前备份已复制');
-    } catch (_) {
-      toast('无法复制，请改用“下载备份文件”', true);
-    }
-  }
-
-  function downloadMetadataJson() {
-    const blob = new Blob([JSON.stringify(buildMetadata({ includeSource: true }), null, 2)], { type: 'application/json;charset=utf-8' });
-    downloadBlob(blob, `lazy-pig-weekly-backup-${dateStamp()}.json`);
-  }
-
   function snapshotState(label) {
     return {
       label,
-      layers: deepClone(state.layers),
       schedule: deepClone(state.schedule),
+      layers: deepClone(state.layers),
       textTemplate: state.textTemplate,
-      templateId: state.templateId,
+      showGuides: state.showGuides,
+      showTextBoxGuides: state.showTextBoxGuides,
+      snapToGrid: state.snapToGrid,
       templateName: state.templateName,
       templateDataUrl: state.templateDataUrl
     };
   }
 
-  function pushHistory(label, options = {}) {
+  function resetHistory(label = '初始化') {
+    state.history = [];
+    state.historyIndex = -1;
+    if (state.hasTemplate) {
+      state.history.push(snapshotState(label));
+      state.historyIndex = 0;
+    }
+    updateHistoryButtons();
+  }
+
+  function pushHistory(label) {
+    if (!state.hasTemplate) return;
     const snapshot = snapshotState(label);
-    if (!options.force && state.historyIndex >= 0) {
+    if (state.historyIndex >= 0) {
       const current = state.history[state.historyIndex];
-      const comparableCurrent = JSON.stringify({ layers: current.layers, schedule: current.schedule, textTemplate: current.textTemplate, templateId: current.templateId, templateName: current.templateName, templateDataUrl: current.templateDataUrl });
-      const comparableNext = JSON.stringify({ layers: snapshot.layers, schedule: snapshot.schedule, textTemplate: snapshot.textTemplate, templateId: snapshot.templateId, templateName: snapshot.templateName, templateDataUrl: snapshot.templateDataUrl });
-      if (comparableCurrent === comparableNext) return;
+      if (JSON.stringify(stripHistoryLabel(current)) === JSON.stringify(stripHistoryLabel(snapshot))) return;
     }
     state.history = state.history.slice(0, state.historyIndex + 1);
     state.history.push(snapshot);
     if (state.history.length > 40) state.history.shift();
     state.historyIndex = state.history.length - 1;
     updateHistoryButtons();
-    saveLocalProject();
   }
 
-  function undo() {
+  function stripHistoryLabel(snapshot) {
+    const copy = { ...snapshot };
+    delete copy.label;
+    return copy;
+  }
+
+  async function undo() {
     if (state.historyIndex <= 0) return;
-    state.historyIndex--;
-    restoreHistorySnapshot(state.history[state.historyIndex]);
+    state.historyIndex -= 1;
+    await restoreHistorySnapshot(state.history[state.historyIndex]);
   }
 
-  function redo() {
+  async function redo() {
     if (state.historyIndex >= state.history.length - 1) return;
-    state.historyIndex++;
-    restoreHistorySnapshot(state.history[state.historyIndex]);
+    state.historyIndex += 1;
+    await restoreHistorySnapshot(state.history[state.historyIndex]);
   }
 
   async function restoreHistorySnapshot(snapshot) {
-    state.layers = deepClone(snapshot.layers);
-    state.schedule = deepClone(snapshot.schedule);
-    state.textTemplate = snapshot.textTemplate;
-    state.selectedLayerId = null;
-    if (snapshot.templateDataUrl) {
-      await setTemplateFromDataUrl(snapshot.templateDataUrl, 'custom', { scaleLayers: false, name: snapshot.templateName || state.templateName });
-    } else {
-      state.templateImage = null;
-      state.templateId = null;
-      state.templateName = '';
-      state.templateDataUrl = null;
-      setTemplateReady(false);
+    try {
+      const templateImage = await loadImage(snapshot.templateDataUrl);
+      await preloadImageLayers(snapshot.layers);
+      state.templateImage = templateImage;
+      state.templateDataUrl = snapshot.templateDataUrl;
+      state.templateName = snapshot.templateName;
+      resizeCanvasToImage(templateImage);
+      state.schedule = deepClone(snapshot.schedule);
+      state.layers = deepClone(snapshot.layers);
+      state.textTemplate = snapshot.textTemplate;
+      state.showGuides = snapshot.showGuides;
+      state.showTextBoxGuides = snapshot.showTextBoxGuides;
+      state.snapToGrid = snapshot.snapToGrid;
+      state.selectedLayerId = null;
+      $('#textTemplate').value = state.textTemplate;
+      $('#showGuides').checked = state.showGuides;
+      $('#showTextBoxGuides').checked = state.showTextBoxGuides;
+      $('#snapToGrid').checked = state.snapToGrid;
+      setTemplateReady(true);
+      buildScheduleForm();
+      renderLayerList();
+      renderCoordinateEditor();
+      updateInspector();
+      fitCanvas();
+      render();
+      updateHistoryButtons();
+    } catch (error) {
+      toast(`无法恢复：${error.message}`, true);
     }
-    $('#textTemplate').value = state.textTemplate;
-    buildScheduleForm();
-    renderLayerList();
-    renderCoordinateEditor();
-    updateInspector();
-    render();
-    updateHistoryButtons();
-    saveLocalProject();
   }
 
   function updateHistoryButtons() {
-    $('#undoBtn').disabled = !state.hasTemplate || state.historyIndex <= 0;
-    $('#redoBtn').disabled = !state.hasTemplate || state.historyIndex >= state.history.length - 1;
-  }
-
-  function saveLocalProject() {
-    try {
-      const data = buildMetadata({ includeSource: true });
-      localStorage.setItem(LOCAL_PROJECT_KEY, JSON.stringify(data));
-    } catch (error) {
-      console.warn('Local save failed', error);
-    }
-  }
-
-  async function restoreLocalProject() {
-    try {
-      const raw = localStorage.getItem(LOCAL_PROJECT_KEY);
-      if (!raw) return;
-      const project = normalizeMetadata(JSON.parse(raw));
-      state.layers = project.layers;
-      state.schedule = project.schedule;
-      state.textTemplate = project.settings.textTemplate;
-      applyEditorSettings(project.settings);
-      $('#textTemplate').value = state.textTemplate;
-      if (project.template?.sourceDataUrl) {
-        await setTemplateFromDataUrl(project.template.sourceDataUrl, 'custom', { scaleLayers: false, name: project.template.name || '已保存的模板' });
-      }
-    } catch (error) {
-      console.warn('Local restore failed', error);
-    }
+    $('#undoBtn').disabled = state.historyIndex <= 0;
+    $('#redoBtn').disabled = state.historyIndex < 0 || state.historyIndex >= state.history.length - 1;
   }
 
   function onKeyDown(event) {
@@ -1657,49 +1863,184 @@
     }
     if (modifier && event.key.toLowerCase() === 's') {
       event.preventDefault();
-      exportPng();
+      if (state.hasTemplate) saveTemplatePng();
       return;
     }
     if (state.mode !== 'layout' || ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
     const layer = selectedLayer();
     if (!layer || layer.locked) return;
+
+    if ((event.key === 'Delete' || event.key === 'Backspace') && layer.role !== 'schedule') {
+      event.preventDefault();
+      deleteSelectedLayer();
+      return;
+    }
+
     const delta = event.shiftKey ? 10 : 1;
     if (event.key === 'ArrowLeft') layer.x -= delta;
     else if (event.key === 'ArrowRight') layer.x += delta;
     else if (event.key === 'ArrowUp') layer.y -= delta;
     else if (event.key === 'ArrowDown') layer.y += delta;
-    else if ((event.key === 'Delete' || event.key === 'Backspace') && layer.role === 'custom') {
-      deleteSelectedLayer();
-      return;
-    } else return;
+    else return;
+
     event.preventDefault();
     constrainLayer(layer);
     updateInspectorFields();
     updateCoordinateRow(layer);
+    updateSelectionStatus();
     render();
-    saveLocalProject();
   }
 
-  function canvasToBlob(canvasElement, type) {
-    return new Promise((resolve, reject) => {
-      try {
-        canvasElement.toBlob(blob => blob ? resolve(blob) : reject(new Error('无法生成 PNG')), type);
-      } catch (error) {
-        if (error?.name === 'SecurityError' || /tainted|origin-clean/i.test(String(error?.message || ''))) {
-          reject(new Error('当前图片无法用于导出。请重新从本地加载这张模板图片后再试。'));
-          return;
-        }
-        reject(error);
-      }
-    });
+  function snap(value) {
+    return state.snapToGrid ? Math.round(value / 4) * 4 : Math.round(value);
+  }
+
+  function normalizeAngle(value) {
+    let angle = Number(value) || 0;
+    angle = ((angle + 180) % 360 + 360) % 360 - 180;
+    return angle;
+  }
+
+  function isImageFile(file) {
+    const name = String(file?.name || '').toLowerCase();
+    return String(file?.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(name);
   }
 
   function fileToDataUrl(file) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(reader.error);
+      reader.onerror = () => reject(reader.error || new Error('文件读取失败'));
       reader.readAsDataURL(file);
+    });
+  }
+
+  async function embedTemplateData(pngBlob, data) {
+    const png = new Uint8Array(await pngBlob.arrayBuffer());
+    assertPng(png);
+    const iendOffset = findPngChunkOffset(png, 'IEND');
+    if (iendOffset < 0) throw new Error('生成的 PNG 不完整');
+
+    const keyword = new TextEncoder().encode(PNG_DATA_KEY);
+    const text = new TextEncoder().encode(JSON.stringify(data));
+    const chunkData = concatBytes(keyword, new Uint8Array([0, 0, 0, 0, 0]), text);
+    const chunk = createPngChunk('iTXt', chunkData);
+    const result = concatBytes(png.subarray(0, iendOffset), chunk, png.subarray(iendOffset));
+    return new Blob([result], { type: 'image/png' });
+  }
+
+  async function readTemplateData(file) {
+    if (!String(file?.name || '').toLowerCase().endsWith('.png') && file?.type !== 'image/png') return null;
+    const png = new Uint8Array(await file.arrayBuffer());
+    assertPng(png);
+    let offset = 8;
+
+    while (offset + 12 <= png.length) {
+      const length = readUint32(png, offset);
+      const type = readAscii(png, offset + 4, 4);
+      const dataStart = offset + 8;
+      const nextOffset = dataStart + length + 4;
+      if (nextOffset > png.length) throw new Error('PNG 文件不完整');
+
+      if (type === 'iTXt') {
+        const data = png.subarray(dataStart, dataStart + length);
+        const parsed = parseInternationalTextChunk(data);
+        if (parsed?.keyword === PNG_DATA_KEY) return JSON.parse(parsed.text);
+      }
+      if (type === 'IEND') break;
+      offset = nextOffset;
+    }
+    return null;
+  }
+
+  function parseInternationalTextChunk(data) {
+    const keywordEnd = data.indexOf(0);
+    if (keywordEnd < 1) return null;
+    const keyword = readAscii(data, 0, keywordEnd);
+    let offset = keywordEnd + 1;
+    if (offset + 2 > data.length) return null;
+    const compressionFlag = data[offset++];
+    offset += 1;
+
+    const languageEnd = data.indexOf(0, offset);
+    if (languageEnd < 0) return null;
+    offset = languageEnd + 1;
+    const translatedEnd = data.indexOf(0, offset);
+    if (translatedEnd < 0) return null;
+    offset = translatedEnd + 1;
+    if (compressionFlag !== 0) return null;
+
+    return { keyword, text: new TextDecoder().decode(data.subarray(offset)) };
+  }
+
+  function assertPng(bytes) {
+    const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+    if (bytes.length < signature.length || signature.some((value, index) => bytes[index] !== value)) {
+      throw new Error('这不是有效的 PNG 图片');
+    }
+  }
+
+  function findPngChunkOffset(bytes, wantedType) {
+    let offset = 8;
+    while (offset + 12 <= bytes.length) {
+      const length = readUint32(bytes, offset);
+      const type = readAscii(bytes, offset + 4, 4);
+      if (type === wantedType) return offset;
+      offset += 12 + length;
+    }
+    return -1;
+  }
+
+  function createPngChunk(type, data) {
+    const typeBytes = new TextEncoder().encode(type);
+    const chunk = new Uint8Array(12 + data.length);
+    writeUint32(chunk, 0, data.length);
+    chunk.set(typeBytes, 4);
+    chunk.set(data, 8);
+    writeUint32(chunk, 8 + data.length, crc32(concatBytes(typeBytes, data)));
+    return chunk;
+  }
+
+  function readUint32(bytes, offset) {
+    return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(offset, false);
+  }
+
+  function writeUint32(bytes, offset, value) {
+    new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint32(offset, value >>> 0, false);
+  }
+
+  function readAscii(bytes, offset, length) {
+    let result = '';
+    for (let index = 0; index < length; index += 1) result += String.fromCharCode(bytes[offset + index]);
+    return result;
+  }
+
+  function concatBytes(...parts) {
+    const result = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+    let offset = 0;
+    for (const part of parts) {
+      result.set(part, offset);
+      offset += part.length;
+    }
+    return result;
+  }
+
+  function crc32(bytes) {
+    let crc = 0xffffffff;
+    for (const byte of bytes) {
+      crc ^= byte;
+      for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  function canvasToBlob(canvasElement, type) {
+    return new Promise((resolve, reject) => {
+      try {
+        canvasElement.toBlob(blob => blob ? resolve(blob) : reject(new Error('无法生成图片')), type);
+      } catch (error) {
+        reject(error);
+      }
     });
   }
 
@@ -1717,6 +2058,10 @@
   function dateStamp() {
     const date = new Date();
     return `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, '0')}${String(date.getDate()).padStart(2, '0')}-${String(date.getHours()).padStart(2, '0')}${String(date.getMinutes()).padStart(2, '0')}`;
+  }
+
+  function uniqueId(prefix) {
+    return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   }
 
   function debounce(fn, wait) {
@@ -1741,111 +2086,6 @@
 
   function cssEscape(value) {
     return window.CSS?.escape ? CSS.escape(value) : value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  }
-
-  async function embedITXtChunk(blob, keyword, text) {
-    const original = new Uint8Array(await blob.arrayBuffer());
-    const signature = original.slice(0, 8);
-    const chunks = [];
-    let offset = 8;
-    while (offset < original.length) {
-      const length = readUint32(original, offset);
-      const type = asciiDecode(original.slice(offset + 4, offset + 8));
-      const end = offset + 12 + length;
-      if (type === 'IEND') {
-        chunks.push(makeITXtChunk(keyword, text));
-        chunks.push(original.slice(offset, end));
-        break;
-      }
-      chunks.push(original.slice(offset, end));
-      offset = end;
-    }
-    return new Blob([signature, ...chunks], { type: 'image/png' });
-  }
-
-  function extractITXtChunk(arrayBuffer, expectedKeyword) {
-    const bytes = new Uint8Array(arrayBuffer);
-    if (asciiDecode(bytes.slice(1, 4)) !== 'PNG') throw new Error('这不是可用的 PNG 文件');
-    let offset = 8;
-    let found = null;
-    while (offset + 12 <= bytes.length) {
-      const length = readUint32(bytes, offset);
-      const type = asciiDecode(bytes.slice(offset + 4, offset + 8));
-      const data = bytes.slice(offset + 8, offset + 8 + length);
-      if (type === 'iTXt') {
-        const firstZero = data.indexOf(0);
-        if (firstZero > 0) {
-          const keyword = asciiDecode(data.slice(0, firstZero));
-          if (keyword === expectedKeyword) {
-            const compressionFlag = data[firstZero + 1];
-            if (compressionFlag !== 0) throw new Error('这个模板文件暂时无法读取');
-            let cursor = firstZero + 3;
-            const languageEnd = data.indexOf(0, cursor);
-            if (languageEnd < 0) throw new Error('模板文件内容不完整');
-            cursor = languageEnd + 1;
-            const translatedEnd = data.indexOf(0, cursor);
-            if (translatedEnd < 0) throw new Error('模板文件内容不完整');
-            cursor = translatedEnd + 1;
-            found = new TextDecoder().decode(data.slice(cursor));
-          }
-        }
-      }
-      offset += 12 + length;
-      if (type === 'IEND') break;
-    }
-    return found;
-  }
-
-  function makeITXtChunk(keyword, text) {
-    const keywordBytes = new TextEncoder().encode(keyword);
-    const textBytes = new TextEncoder().encode(text);
-    const data = new Uint8Array(keywordBytes.length + 5 + textBytes.length);
-    data.set(keywordBytes, 0);
-    let pointer = keywordBytes.length;
-    data[pointer++] = 0;
-    data[pointer++] = 0;
-    data[pointer++] = 0;
-    data[pointer++] = 0;
-    data[pointer++] = 0;
-    data.set(textBytes, pointer);
-    return makePngChunk('iTXt', data);
-  }
-
-  function makePngChunk(type, data) {
-    const typeBytes = new TextEncoder().encode(type);
-    const output = new Uint8Array(12 + data.length);
-    writeUint32(output, 0, data.length);
-    output.set(typeBytes, 4);
-    output.set(data, 8);
-    const crcInput = new Uint8Array(typeBytes.length + data.length);
-    crcInput.set(typeBytes);
-    crcInput.set(data, typeBytes.length);
-    writeUint32(output, 8 + data.length, crc32(crcInput));
-    return output;
-  }
-
-  function crc32(bytes) {
-    let crc = 0xffffffff;
-    for (const byte of bytes) {
-      crc ^= byte;
-      for (let index = 0; index < 8; index++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
-    }
-    return (crc ^ 0xffffffff) >>> 0;
-  }
-
-  function readUint32(bytes, offset) {
-    return ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
-  }
-
-  function writeUint32(bytes, offset, value) {
-    bytes[offset] = value >>> 24;
-    bytes[offset + 1] = value >>> 16;
-    bytes[offset + 2] = value >>> 8;
-    bytes[offset + 3] = value;
-  }
-
-  function asciiDecode(bytes) {
-    return String.fromCharCode(...bytes);
   }
 
   init().catch(error => {
